@@ -5,22 +5,14 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import activateSmartCompaction, {
-  type SmartCompactionDetails,
-} from "../extensions/smart-compaction.ts";
-import {
-  CONTINUATION_PROMPT_ENV,
-  CONTINUATION_PROMPT_FLAG,
-  DEFAULT_CONTINUATION_PROMPT,
   RECOVERY_PROMPT,
-  resolveContinuationPrompt,
+  type SmartCompactionDetails,
 } from "../extensions/smart-compaction.ts";
 
 type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown | Promise<unknown>;
 
 function setup(
   options: {
-    flagValue?: string;
-    environmentPrompt?: string;
     hasPendingMessages?: boolean;
   } = {},
 ) {
@@ -29,25 +21,21 @@ function setup(
   let hasPendingMessages = options.hasPendingMessages ?? false;
   const compact = vi.fn<ExtensionContext["compact"]>();
   const notify = vi.fn();
+  const registerFlag = vi.fn();
   const sendUserMessage = vi.fn<ExtensionAPI["sendUserMessage"]>();
 
   const api = {
-    getFlag: vi.fn((name: string) =>
-      name === CONTINUATION_PROMPT_FLAG ? options.flagValue : undefined,
-    ),
     on(event: string, handler: EventHandler) {
       handlers.set(event, handler);
     },
-    registerFlag: vi.fn(),
+    registerFlag,
     registerTool(definition: ToolDefinition<any, SmartCompactionDetails>) {
       tool = definition;
     },
     sendUserMessage,
   } as unknown as ExtensionAPI;
 
-  activateSmartCompaction(api, {
-    [CONTINUATION_PROMPT_ENV]: options.environmentPrompt,
-  });
+  activateSmartCompaction(api);
 
   function createContext(sessionId = "session-a"): ExtensionContext {
     return {
@@ -63,8 +51,17 @@ function setup(
     return tool;
   }
 
-  async function executeTool(ctx = createContext()) {
-    return getTool().execute("tool-call-1", {}, undefined, undefined, ctx);
+  async function executeTool(
+    ctx = createContext(),
+    continuationPrompt = "Continue from the saved checkpoint.",
+  ) {
+    return getTool().execute(
+      "tool-call-1",
+      { continuationPrompt },
+      undefined,
+      undefined,
+      ctx,
+    );
   }
 
   async function emit(
@@ -95,6 +92,7 @@ function setup(
     getTool,
     handlers,
     notify,
+    registerFlag,
     sendUserMessage,
     setPendingMessages(value: boolean) {
       hasPendingMessages = value;
@@ -120,53 +118,37 @@ function sessionCompactEvent(reason: "manual" | "threshold" | "overflow") {
   };
 }
 
-describe("smart-compaction configuration", () => {
-  it("exports the approved configuration names and default", () => {
-    expect(CONTINUATION_PROMPT_FLAG).toBe("smart-compaction-continuation-prompt");
-    expect(CONTINUATION_PROMPT_ENV).toBe("PI_SMART_COMPACTION_CONTINUATION_PROMPT");
-    expect(DEFAULT_CONTINUATION_PROMPT).toBe(
-      "The compaction has been completed. Please continue. Work completely autonomously. Use subagents and workflows wherever it makes sense.",
-    );
-  });
-
-  it("uses CLI, then environment, then default precedence", () => {
-    expect(resolveContinuationPrompt(" CLI prompt ", "environment prompt")).toBe("CLI prompt");
-    expect(resolveContinuationPrompt(undefined, " environment prompt ")).toBe("environment prompt");
-    expect(resolveContinuationPrompt(undefined, undefined)).toBe(DEFAULT_CONTINUATION_PROMPT);
-  });
-
-  it("treats non-string and blank values as unset", () => {
-    expect(resolveContinuationPrompt(false, "environment prompt")).toBe("environment prompt");
-    expect(resolveContinuationPrompt("   ", " environment prompt ")).toBe("environment prompt");
-    expect(resolveContinuationPrompt("\n", "\t")).toBe(DEFAULT_CONTINUATION_PROMPT);
-  });
-});
-
 describe("smart-compaction tool", () => {
-  it("registers the approved flag and LLM-facing contract", () => {
+  it("registers a required nonblank continuation prompt and no configuration flag", () => {
     const harness = setup();
     const tool = harness.getTool();
 
-    expect(harness.api.registerFlag).toHaveBeenCalledWith(CONTINUATION_PROMPT_FLAG, {
-      description: "Continuation prompt sent after smart compaction completes",
-      type: "string",
-    });
+    expect(harness.registerFlag).not.toHaveBeenCalled();
     expect(tool.name).toBe("smart-compaction");
     expect(tool.label).toBe("Smart Compaction");
-    expect(tool.description).toBe(
-      "Schedule Pi's native context compaction for the end of the current turn and automatically resume the task afterward. Use this during long-running work when the context has grown substantially and you have reached a safe semantic checkpoint—after completing a coherent step, saving important artifacts or results, and leaving a clear next action. Do not call it at task start, during an edit or unresolved operation, while awaiting critical results, or repeatedly. After calling this tool, stop the current turn. The extension will run native compaction and then send a configured continuation prompt to begin a new turn. Pi's automatic threshold compaction remains available as an emergency fallback.",
-    );
+    expect(tool.description).toContain("required continuationPrompt");
+    expect(tool.description).toContain("current objective");
+    expect(tool.description).toContain("next action");
     expect(tool.promptSnippet).toBe(
-      "smart-compaction: compact at a coherent checkpoint and automatically resume",
+      "smart-compaction: compact at a coherent checkpoint and resume with your supplied prompt",
     );
     expect(tool.promptGuidelines).toEqual([
       "Use smart-compaction proactively during long autonomous tasks at a stable checkpoint before context pressure becomes critical.",
-      "Before calling smart-compaction, complete the current coherent step, persist important state, and leave a clear next action; call it alone and do not begin new work afterward.",
+      "Set continuationPrompt to the exact self-contained instruction for the next turn, including the current objective, completed checkpoint, next action, and important constraints.",
+      "Before calling smart-compaction, complete the current coherent step and persist important state; call it alone and do not begin new work afterward.",
       "Do not call smart-compaction at task start, in the middle of an operation, or repeatedly.",
     ]);
     expect(tool.parameters).toEqual({
       type: "object",
-      properties: {},
+      properties: {
+        continuationPrompt: {
+          type: "string",
+          minLength: 1,
+          pattern: "\\S",
+          description: expect.any(String),
+        },
+      },
+      required: ["continuationPrompt"],
       additionalProperties: false,
     });
     expect(tool.executionMode).toBe("sequential");
@@ -199,6 +181,27 @@ describe("smart-compaction tool", () => {
     expect(duplicate.details).toEqual({ status: "already-scheduled" });
     expect(duplicate.terminate).toBe(true);
     expect(harness.compact).not.toHaveBeenCalled();
+  });
+
+  it("keeps the first accepted continuation prompt when duplicate calls race", async () => {
+    const harness = setup();
+    const ctx = harness.createContext();
+
+    await harness.executeTool(ctx, "  First accepted prompt.  ");
+    await harness.executeTool(ctx, "Replacement prompt.");
+    await harness.emit("turn_end", ctx);
+    const options = harness.compact.mock.calls[0]?.[0];
+
+    options?.onComplete?.({
+      summary: "summary",
+      firstKeptEntryId: "entry-1",
+      tokensBefore: 100_000,
+    });
+
+    expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+    expect(harness.sendUserMessage).toHaveBeenCalledWith("First accepted prompt.", {
+      deliverAs: "followUp",
+    });
   });
 
   it("does nothing at turn_end without a scheduled request", async () => {
@@ -258,10 +261,10 @@ describe("smart-compaction tool", () => {
     expect(harness.compact).toHaveBeenCalledTimes(1);
   });
 
-  it("starts a new turn with the configured prompt after successful compaction", async () => {
-    const harness = setup({ flagValue: " Resume from the saved next action. " });
+  it("starts a new turn with the trimmed tool prompt after successful compaction", async () => {
+    const harness = setup();
     const ctx = harness.createContext();
-    await harness.executeTool(ctx);
+    await harness.executeTool(ctx, "  Resume from the saved next action.  ");
     await harness.emit("turn_end", ctx);
     const options = harness.compact.mock.calls[0]?.[0];
 
@@ -290,7 +293,7 @@ describe("smart-compaction tool", () => {
   it("continues truthfully after native compaction fails", async () => {
     const harness = setup();
     const ctx = harness.createContext();
-    await harness.executeTool(ctx);
+    await harness.executeTool(ctx, "Success-only continuation.");
     await harness.emit("turn_end", ctx);
     const options = harness.compact.mock.calls[0]?.[0];
 
@@ -303,14 +306,18 @@ describe("smart-compaction tool", () => {
     expect(harness.sendUserMessage).toHaveBeenCalledWith(RECOVERY_PROMPT, {
       deliverAs: "followUp",
     });
+    expect(harness.sendUserMessage).not.toHaveBeenCalledWith(
+      "Success-only continuation.",
+      expect.anything(),
+    );
   });
 
   it.each(["threshold", "overflow"] as const)(
     "reconciles %s compaction that completes before the pending manual callback",
     async (reason) => {
-      const harness = setup({ flagValue: "Resume after automatic compaction." });
+      const harness = setup();
       const ctx = harness.createContext();
-      await harness.executeTool(ctx);
+      await harness.executeTool(ctx, "Resume after automatic compaction.");
       await harness.emit("turn_end", ctx);
       const options = harness.compact.mock.calls[0]?.[0];
 
@@ -339,9 +346,9 @@ describe("smart-compaction tool", () => {
   );
 
   it("leaves manual session_compact success to the ctx.compact callback", async () => {
-    const harness = setup({ flagValue: "Resume after manual compaction." });
+    const harness = setup();
     const ctx = harness.createContext();
-    await harness.executeTool(ctx);
+    await harness.executeTool(ctx, "Resume after manual compaction.");
     await harness.emit("turn_end", ctx);
     const options = harness.compact.mock.calls[0]?.[0];
 
@@ -363,12 +370,12 @@ describe("smart-compaction tool", () => {
   });
 
   it("continues after successful compaction even when UI notification throws", async () => {
-    const harness = setup({ flagValue: "Resume despite UI failure." });
+    const harness = setup();
     const ctx = harness.createContext();
     harness.notify.mockImplementation(() => {
       throw new Error("UI unavailable");
     });
-    await harness.executeTool(ctx);
+    await harness.executeTool(ctx, "Resume despite UI failure.");
     await harness.emit("turn_end", ctx);
     const options = harness.compact.mock.calls[0]?.[0];
 
@@ -519,9 +526,9 @@ describe("smart-compaction tool", () => {
   );
 
   it("does not let an obsolete callback disturb a replacement request", async () => {
-    const harness = setup({ flagValue: "Resume the current request." });
+    const harness = setup();
     const ctx = harness.createContext();
-    await harness.executeTool(ctx);
+    await harness.executeTool(ctx, "Obsolete request prompt.");
     await harness.emit("turn_end", ctx);
     const obsolete = harness.compact.mock.calls[0]?.[0];
 
@@ -531,7 +538,7 @@ describe("smart-compaction tool", () => {
       oldLeafId: "entry-2",
       fromExtension: false,
     });
-    await harness.executeTool(ctx);
+    await harness.executeTool(ctx, "Resume the current request.");
     await harness.emit("turn_end", ctx);
     const current = harness.compact.mock.calls[1]?.[0];
 
@@ -554,6 +561,10 @@ describe("smart-compaction tool", () => {
     });
 
     expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+    expect(harness.sendUserMessage).toHaveBeenCalledWith(
+      "Resume the current request.",
+      { deliverAs: "followUp" },
+    );
   });
 
   it("does not intercept cancellable pre-compaction events", () => {

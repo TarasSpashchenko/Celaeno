@@ -23,7 +23,7 @@
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
     "pack:dry-run": "npm pack --dry-run",
-    "verify": "npm run check && npm run pack:dry-run && pi -e ./extensions/smart-compaction.ts --smart-compaction-continuation-prompt \"Resume.\" --list-models"
+    "verify": "npm run check && npm run pack:dry-run && pi -e ./extensions/smart-compaction.ts --list-models"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "^0.84.1",

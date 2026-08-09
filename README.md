@@ -8,13 +8,14 @@ after Pi finishes compacting.
 ## How it works
 
 1. The LLM finishes a coherent step, persists important results, and calls
-   `smart-compaction`.
+   `smart-compaction` with the exact prompt that should resume the task.
 2. The tool schedules compaction and ends the current turn.
 3. At `turn_end`, once Pi has no pending steering or follow-up messages, the
    extension calls Pi's native `ctx.compact()` API. If messages are pending, the
    request stays scheduled for a later `turn_end`.
-4. After successful compaction, the extension sends a continuation user message,
-   queued as a follow-up so it starts the next agent turn safely.
+4. After successful compaction, the extension sends the trimmed
+   `continuationPrompt` as a follow-up user message so it starts the next agent
+   turn safely.
 
 The extension does not implement its own summarizer and does not disable Pi's
 automatic threshold or overflow compaction. Native automatic compaction remains
@@ -40,35 +41,25 @@ pi install /absolute/path/to/pi-smart-compaction
 
 Project-local Pi extensions load only after the project has been trusted.
 
-## Configure the continuation prompt
+## Provide the continuation prompt
 
-The prompt is resolved in this order:
+Every `smart-compaction` call requires one argument:
 
-1. `--smart-compaction-continuation-prompt`
-2. `PI_SMART_COMPACTION_CONTINUATION_PROMPT`
-3. the built-in default
-
-CLI example:
-
-```sh
-pi --smart-compaction-continuation-prompt \
-  "Compaction finished. Resume from the recorded next action and continue autonomously."
+```json
+{
+  "continuationPrompt": "Continue implementing the import pipeline. The parser and unit tests are complete; next add malformed-record integration coverage, preserve the existing API, run npm test, and continue autonomously."
+}
 ```
 
-Environment example:
+`continuationPrompt` must be a nonblank string. Surrounding whitespace is
+trimmed, and the first accepted call's value is stored with the active request.
+If a duplicate call arrives while compaction is scheduled or running, it cannot
+replace that prompt.
 
-```sh
-export PI_SMART_COMPACTION_CONTINUATION_PROMPT="Compaction finished. Continue autonomously."
-pi
-```
-
-The built-in default is:
-
-```text
-The compaction has been completed. Please continue. Work completely autonomously. Use subagents and workflows wherever it makes sense.
-```
-
-Empty or whitespace-only flag and environment values are ignored.
+Write the prompt as a self-contained instruction for the post-compaction turn.
+Include the current objective, the checkpoint already reached, the next concrete
+action, and any important constraints. There is no CLI flag, environment
+variable, or built-in success prompt.
 
 ## When the LLM should use the tool
 
@@ -82,8 +73,9 @@ start more work afterward. Pi's batch-level termination signal cannot enforce
 that the tool was the only call in a mixed batch, so this is an LLM-facing usage
 constraint rather than a host-enforced invariant.
 
-If native compaction fails, the extension reports the error and starts a
-truthful recovery turn that continues without assuming compaction succeeded.
+If native compaction fails, the extension does not send `continuationPrompt`.
+It reports the error and starts a truthful recovery turn that continues without
+assuming compaction succeeded.
 
 Requests exist only in memory. They are cancelled when Pi commits a session
 replacement or reload, shuts down the extension runtime, starts a new runtime,
@@ -100,7 +92,7 @@ npm run check
 `npm run check` is the fast contributor loop for type-checking and unit tests.
 Before handing off a change, run `npm run verify`; it repeats the fast checks,
 validates the npm package with a dry run, and runs the deterministic no-LLM Pi
-load smoke with the continuation flag registered.
+load smoke.
 
 The extension source is TypeScript and is loaded directly by Pi; no build step
 is required.

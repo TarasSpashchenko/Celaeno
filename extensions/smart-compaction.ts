@@ -1,11 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-export const CONTINUATION_PROMPT_FLAG = "smart-compaction-continuation-prompt";
-export const CONTINUATION_PROMPT_ENV = "PI_SMART_COMPACTION_CONTINUATION_PROMPT";
-export const DEFAULT_CONTINUATION_PROMPT =
-  "The compaction has been completed. Please continue. Work completely autonomously. Use subagents and workflows wherever it makes sense.";
-
 export type SmartCompactionStatus = "scheduled" | "already-scheduled" | "compacting";
 
 export interface SmartCompactionDetails {
@@ -15,10 +10,15 @@ export interface SmartCompactionDetails {
 interface ActiveRequest {
   phase: "scheduled" | "compacting";
   sessionId: string;
+  continuationPrompt: string;
+}
+
+interface SmartCompactionParams {
+  continuationPrompt: string;
 }
 
 const TOOL_DESCRIPTION =
-  "Schedule Pi's native context compaction for the end of the current turn and automatically resume the task afterward. Use this during long-running work when the context has grown substantially and you have reached a safe semantic checkpoint—after completing a coherent step, saving important artifacts or results, and leaving a clear next action. Do not call it at task start, during an edit or unresolved operation, while awaiting critical results, or repeatedly. After calling this tool, stop the current turn. The extension will run native compaction and then send a configured continuation prompt to begin a new turn. Pi's automatic threshold compaction remains available as an emergency fallback.";
+  "Schedule Pi's native context compaction for the end of the current turn and automatically resume afterward. Use this during long-running work when context has grown substantially and you have reached a safe semantic checkpoint. The required continuationPrompt is trimmed, stored with this request, and sent as the exact instruction for the next turn after successful compaction; make it self-contained by including the current objective, completed checkpoint, next action, and important constraints. Do not call at task start, during an unresolved operation, while awaiting critical results, or repeatedly. After calling, stop the current turn. Pi's automatic threshold compaction remains available as an emergency fallback.";
 
 const SCHEDULED_MESSAGE =
   "Smart compaction is scheduled for the end of this turn. Stop here; the task will resume automatically after compaction.";
@@ -34,28 +34,12 @@ function toolResult(status: SmartCompactionStatus, text: string) {
   };
 }
 
-function nonBlankString(value: boolean | string | undefined): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-export function resolveContinuationPrompt(
-  flagValue: boolean | string | undefined,
-  environmentValue: string | undefined,
-): string {
-  return nonBlankString(flagValue) ?? nonBlankString(environmentValue) ?? DEFAULT_CONTINUATION_PROMPT;
-}
-
 class SmartCompactionController {
   private activeRequest: ActiveRequest | undefined;
 
-  constructor(
-    private readonly pi: ExtensionAPI,
-    private readonly environment: NodeJS.ProcessEnv,
-  ) {}
+  constructor(private readonly pi: ExtensionAPI) {}
 
-  execute(ctx: ExtensionContext) {
+  execute(ctx: ExtensionContext, continuationPrompt: string) {
     if (this.activeRequest) {
       if (this.activeRequest.phase === "compacting") {
         return toolResult(
@@ -72,6 +56,7 @@ class SmartCompactionController {
     this.activeRequest = {
       phase: "scheduled",
       sessionId: ctx.sessionManager.getSessionId(),
+      continuationPrompt: continuationPrompt.trim(),
     };
     return toolResult("scheduled", SCHEDULED_MESSAGE);
   }
@@ -133,13 +118,7 @@ class SmartCompactionController {
     if (!this.isCurrentRequest(request, ctx)) return;
     this.invalidate();
     this.notify(ctx, "Smart compaction completed", "info");
-    this.pi.sendUserMessage(
-      resolveContinuationPrompt(
-        this.pi.getFlag(CONTINUATION_PROMPT_FLAG),
-        this.environment[CONTINUATION_PROMPT_ENV],
-      ),
-      { deliverAs: "followUp" },
-    );
+    this.pi.sendUserMessage(request.continuationPrompt, { deliverAs: "followUp" });
   }
 
   private failRequest(
@@ -154,31 +133,35 @@ class SmartCompactionController {
   }
 }
 
-export function activateSmartCompaction(
-  pi: ExtensionAPI,
-  environment: NodeJS.ProcessEnv = process.env,
-): void {
-  const controller = new SmartCompactionController(pi, environment);
-
-  pi.registerFlag(CONTINUATION_PROMPT_FLAG, {
-    description: "Continuation prompt sent after smart compaction completes",
-    type: "string",
-  });
+export function activateSmartCompaction(pi: ExtensionAPI): void {
+  const controller = new SmartCompactionController(pi);
 
   pi.registerTool({
     name: "smart-compaction",
     label: "Smart Compaction",
     description: TOOL_DESCRIPTION,
-    promptSnippet: "smart-compaction: compact at a coherent checkpoint and automatically resume",
+    promptSnippet:
+      "smart-compaction: compact at a coherent checkpoint and resume with your supplied prompt",
     promptGuidelines: [
       "Use smart-compaction proactively during long autonomous tasks at a stable checkpoint before context pressure becomes critical.",
-      "Before calling smart-compaction, complete the current coherent step, persist important state, and leave a clear next action; call it alone and do not begin new work afterward.",
+      "Set continuationPrompt to the exact self-contained instruction for the next turn, including the current objective, completed checkpoint, next action, and important constraints.",
+      "Before calling smart-compaction, complete the current coherent step and persist important state; call it alone and do not begin new work afterward.",
       "Do not call smart-compaction at task start, in the middle of an operation, or repeatedly.",
     ],
-    parameters: Type.Object({}, { additionalProperties: false }),
+    parameters: Type.Object(
+      {
+        continuationPrompt: Type.String({
+          minLength: 1,
+          pattern: "\\S",
+          description:
+            "Exact self-contained instruction to send as the next user turn after successful compaction. Include the current objective, completed checkpoint, next action, and important constraints needed to continue autonomously.",
+        }),
+      },
+      { additionalProperties: false },
+    ),
     executionMode: "sequential",
-    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-      return controller.execute(ctx);
+    async execute(_toolCallId, params: SmartCompactionParams, _signal, _onUpdate, ctx) {
+      return controller.execute(ctx, params.continuationPrompt);
     },
   });
 
