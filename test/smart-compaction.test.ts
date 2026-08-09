@@ -248,6 +248,22 @@ describe("smart-compaction tool", () => {
     expect(harness.compact).toHaveBeenCalledTimes(1);
   });
 
+  it("invalidates a scheduled request when its pending state cannot be read", async () => {
+    const harness = setup();
+    const ctx = harness.createContext();
+    await harness.executeTool(ctx);
+    vi.spyOn(ctx, "hasPendingMessages").mockImplementation(() => {
+      throw new Error("context unavailable");
+    });
+
+    await expect(harness.emit("turn_end", ctx)).resolves.toBeUndefined();
+
+    expect(harness.compact).not.toHaveBeenCalled();
+    await expect(harness.executeTool(harness.createContext())).resolves.toMatchObject({
+      details: { status: "scheduled" },
+    });
+  });
+
   it("reports compacting without creating a second request", async () => {
     const harness = setup();
     const ctx = harness.createContext();
@@ -323,6 +339,10 @@ describe("smart-compaction tool", () => {
     harness.compact.mock.calls[0]?.[0]?.onError?.(new Error("Nothing to compact"));
 
     expect(harness.sendUserMessage).not.toHaveBeenCalled();
+    expect(harness.notify).toHaveBeenCalledWith(
+      "Smart compaction failed: Nothing to compact",
+      "error",
+    );
     expect(harness.notify).toHaveBeenCalledWith(
       "Smart compaction continuation skipped because newer messages are pending",
       "info",

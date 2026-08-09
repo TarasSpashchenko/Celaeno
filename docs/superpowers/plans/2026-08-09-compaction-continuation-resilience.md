@@ -27,10 +27,10 @@
 - Modify: `extensions/smart-compaction.ts`
 
 **Interfaces:**
-- Consumes: `ExtensionContext.hasPendingMessages(): boolean`, `ExtensionAPI.sendUserMessage(...): void`, existing native compaction callbacks.
-- Produces: internal `DeliveryRequest` state and bounded `attemptDelivery(request, ctx)` behavior; no new public exports.
+- Consumes: `ExtensionContext.hasPendingMessages(): boolean`, `ExtensionAPI.sendUserMessage(...): void`, Pi `input` events, and existing native compaction callbacks.
+- Produces: internal `DeliveryRequest` state, bounded `attemptDelivery(request, ctx)` behavior, and phase-aware `onInput` handling with a controller-owned self-dispatch guard; no new public exports.
 
-- [ ] **Step 1: Add failing steering-precedence tests**
+- [x] **Step 1: Add failing steering-precedence tests**
 
 Add a test in `test/smart-compaction.test.ts` that schedules and starts compaction, sets pending messages before `onComplete`, and proves the stored prompt is skipped and the request clears:
 
@@ -58,7 +58,7 @@ it("lets newer pending messages supersede continuation after compaction", async 
 
 Add an equivalent failure-path test proving pending input suppresses `RECOVERY_PROMPT` after `onError`.
 
-- [ ] **Step 2: Add failing retry and identity tests**
+- [x] **Step 2: Add failing retry and identity tests**
 
 Use `vi.useFakeTimers()` with `try/finally { vi.useRealTimers(); }`. Add literal tests for:
 
@@ -81,13 +81,13 @@ Add separate tests proving:
 - the fixed recovery prompt retries after a transient synchronous exception; and
 - threshold/overflow completion followed by a late manual callback cannot duplicate a retry or delivery.
 
-- [ ] **Step 3: Run the focused suite and capture RED**
+- [x] **Step 3: Run the focused suite and capture RED**
 
 Run `npm test -- test/smart-compaction.test.ts`.
 
 Expected: the new tests fail because completion currently sends despite pending messages, invalidates before dispatch, and has no delivery retry state.
 
-- [ ] **Step 4: Add the delivery request types and constants**
+- [x] **Step 4: Add the delivery request types and constants**
 
 In `extensions/smart-compaction.ts`, replace the single request interface with:
 
@@ -116,7 +116,7 @@ const DELIVERY_RETRY_DELAYS_MS = [250, 1_000] as const;
 
 Treat both `compacting` and `delivering` as the existing public `compacting` status in `execute()`.
 
-- [ ] **Step 5: Implement pending-state validation and timer-safe invalidation**
+- [x] **Step 5: Implement pending-state validation and timer-safe invalidation**
 
 Add a helper that returns `"clear"`, `"pending"`, or `"stale"` and catches stale-context errors:
 
@@ -132,7 +132,7 @@ private pendingState(ctx: ExtensionContext): "clear" | "pending" | "stale" {
 
 Update `invalidate()` to clear `retryTimer` only when the active request is in `delivering`, then clear `activeRequest`.
 
-- [ ] **Step 6: Implement delivery transition and bounded retries**
+- [x] **Step 6: Implement delivery transition and bounded retries**
 
 Replace direct success/failure sends with a transition that creates a new delivery object, making late callbacks obsolete:
 
@@ -168,13 +168,13 @@ Set `retryTimer` before returning. In its callback, clear that field and re-ente
 
 Use `beginDelivery(request, ctx, request.continuationPrompt, "Smart compaction completed")` for success. For native compaction failure, retain the existing failure notification and call `beginDelivery(request, ctx, RECOVERY_PROMPT)`.
 
-- [ ] **Step 7: Run focused GREEN and typecheck**
+- [x] **Step 7: Run focused GREEN and typecheck**
 
 Run `npm test -- test/smart-compaction.test.ts`, then `npm run typecheck`.
 
 Expected: all focused tests pass with no leaked fake timers, and TypeScript accepts the discriminated request state.
 
-- [ ] **Step 8: Commit the state-machine change**
+- [x] **Step 8: Commit the state-machine change**
 
 Stage `extensions/smart-compaction.ts` and `test/smart-compaction.test.ts`, then commit as `fix: harden compaction continuation delivery`.
 
@@ -188,7 +188,7 @@ Stage `extensions/smart-compaction.ts` and `test/smart-compaction.test.ts`, then
 - Consumes: the delivery policy implemented in Task 1.
 - Produces: public documentation matching observable package behavior and an empty deferred-work backlog.
 
-- [ ] **Step 1: Document steering precedence and retries**
+- [x] **Step 1: Document steering precedence and retries**
 
 Add concise README behavior stating:
 
@@ -203,17 +203,17 @@ extension API does not expose later asynchronous delivery failures, so those
 cannot be detected or retried by this package.
 ```
 
-- [ ] **Step 2: Remove resolved deferred work**
+- [x] **Step 2: Remove resolved deferred work**
 
 Delete `_bmad-output/implementation-artifacts/deferred-work.md`; both entries are addressed by this change and no entries remain.
 
-- [ ] **Step 3: Verify documentation consistency**
+- [x] **Step 3: Verify documentation consistency**
 
 Run `rg -n "250 ms|1,000 ms|newer queued|asynchronous" README.md` and `git diff --check`.
 
 Expected: README contains all four concepts and the diff has no whitespace errors.
 
-- [ ] **Step 4: Commit documentation and ledger cleanup**
+- [x] **Step 4: Commit documentation and ledger cleanup**
 
 Stage `README.md` and the ledger deletion, then commit as `docs: explain resilient continuation delivery`.
 
@@ -229,26 +229,26 @@ Stage `README.md` and the ledger deletion, then commit as `docs: explain resilie
 - Consumes: Tasks 1–2 commits.
 - Produces: reviewed feature branch and pull request against protected `master`.
 
-- [ ] **Step 1: Run full verification**
+- [x] **Step 1: Run full verification**
 
 Run `npm run verify`.
 
 Expected: typecheck, all tests, npm package dry-run, and real no-LLM Pi extension loading pass.
 
-- [ ] **Step 2: Verify requirements and repository state**
+- [x] **Step 2: Verify requirements and repository state**
 
 Run `git diff --check master...HEAD`, `git status --short --branch`, and `git log --oneline master..HEAD`.
 
 Expected: clean feature branch with design, implementation, and documentation commits only.
 
-- [ ] **Step 3: Run independent code review**
+- [x] **Step 3: Run independent code review**
 
 Use `superpowers:requesting-code-review` and the project's BMad adversarial/edge-case review against `master...HEAD`. Classify findings; fix only concrete in-scope defects with new failing tests.
 
-- [ ] **Step 4: Re-run verification after review**
+- [x] **Step 4: Re-run verification after review**
 
 Run `npm run verify` again after any review fixes. Expected: complete success from a clean branch.
 
-- [ ] **Step 5: Push the feature branch and open a PR**
+- [x] **Step 5: Push the feature branch and open a PR**
 
 Push `fix/compaction-continuation-resilience` to `origin`, then create a pull request with base `master` and that head branch. The PR description must summarize newer-steering precedence, synchronous retry behavior, Pi's asynchronous-observation limitation, test evidence, and deferred-ledger cleanup.

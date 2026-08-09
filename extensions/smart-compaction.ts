@@ -31,6 +31,7 @@ interface SmartCompactionParams {
 }
 
 const DELIVERY_RETRY_DELAYS_MS = [250, 1_000] as const;
+const DELIVERY_ATTEMPT_LIMIT = DELIVERY_RETRY_DELAYS_MS.length + 1;
 
 const TOOL_DESCRIPTION =
   "Schedule Pi's native context compaction for the end of the current turn and automatically resume afterward. Use this during long-running work when context has grown substantially and you have reached a safe semantic checkpoint. The required continuationPrompt is trimmed, stored with this request, and sent as the exact instruction for the next turn after successful compaction; make it self-contained by including the current objective, completed checkpoint, next action, and important constraints. Do not call at task start, during an unresolved operation, while awaiting critical results, or repeatedly. After calling, stop the current turn. Pi's automatic threshold compaction remains available as an emergency fallback.";
@@ -86,7 +87,12 @@ class SmartCompactionController {
 
     if (!this.validateCurrentRequest(request, ctx)) return;
 
-    if (ctx.hasPendingMessages()) return;
+    const pendingState = this.pendingState(ctx);
+    if (pendingState === "pending") return;
+    if (pendingState === "stale") {
+      this.invalidate();
+      return;
+    }
 
     request.phase = "compacting";
     ctx.compact({
@@ -148,7 +154,7 @@ class SmartCompactionController {
     }
   }
 
-  private deliveryErrorMessage(error: unknown): string {
+  private safeErrorMessage(error: unknown): string {
     try {
       if (error instanceof Error && typeof error.message === "string") {
         return error.message;
@@ -207,7 +213,7 @@ class SmartCompactionController {
     error: unknown,
   ): void {
     if (!this.validateCurrentRequest(request, ctx)) return;
-    this.notify(ctx, `Smart compaction failed: ${this.deliveryErrorMessage(error)}`, "error");
+    this.notify(ctx, `Smart compaction failed: ${this.safeErrorMessage(error)}`, "error");
     this.beginDelivery(request, ctx, RECOVERY_PROMPT);
   }
 
@@ -262,13 +268,13 @@ class SmartCompactionController {
     if (dispatchFailed) {
       if (!this.validateCurrentRequest(request, ctx)) return;
       request.deliveryAttempts += 1;
-      const message = this.deliveryErrorMessage(dispatchError);
+      const message = this.safeErrorMessage(dispatchError);
       const retryDelay = DELIVERY_RETRY_DELAYS_MS[request.deliveryAttempts - 1];
       if (retryDelay === undefined) {
         this.invalidate();
         this.notify(
           ctx,
-          `Smart compaction continuation delivery failed after 3 attempts: ${message}`,
+          `Smart compaction continuation delivery failed after ${DELIVERY_ATTEMPT_LIMIT} attempts: ${message}`,
           "error",
         );
         return;

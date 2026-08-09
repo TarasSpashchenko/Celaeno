@@ -36,6 +36,16 @@ Before starting each delivery attempt, query `ctx.hasPendingMessages()`.
 
 This gives newer user direction precedence while allowing Pi's existing queue to continue the task. The same rule applies to successful-compaction continuation and failed-compaction recovery, preventing either extension-authored prompt from competing with newer input.
 
+The Pi `input` event closes the gap where a queued input can be consumed before
+the next pending-state probe. Input leaves a `scheduled` request intact so its
+first accepted prompt and pending-message deferral remain authoritative. Once a
+request is `compacting` or `delivering`, newer interactive, RPC, or unrelated
+extension input invalidates it and its retry timer with the same informational
+supersession notification. The controller tracks its synchronous
+`sendUserMessage()` window and exempts only the extension input emitted by that
+delivery, preventing self-cancellation without exempting later unrelated
+extension input.
+
 If the context is stale and the pending-state query throws, treat the request as no longer deliverable and invalidate it without sending.
 
 ## Delivery Retry Policy
@@ -57,6 +67,7 @@ A call that returns normally is considered accepted by Pi: invalidate the reques
 
 - Native compaction success selects the LLM-provided continuation prompt.
 - Native compaction failure selects the fixed `RECOVERY_PROMPT` and retains the existing compaction-failure notification.
+- Threshold or overflow success upgrades a waiting recovery prompt in place to the original continuation, preserving its retry timer and accumulated attempt count without resetting the delivery budget.
 - A newer pending message skips selected-message delivery with an informational notification.
 - Transient synchronous delivery failures show retry errors but do not clear request state prematurely.
 - Exhausted synchronous retries show a final error and clear the request so a later manual attempt is possible.

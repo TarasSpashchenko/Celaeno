@@ -21,6 +21,14 @@ The extension checks Pi's queued steering and follow-up messages again before
 every continuation attempt. Newer queued input takes precedence, so the stored
 continuation or recovery prompt is skipped instead of competing with it.
 
+New input does not cancel a request that is still `scheduled`; that request
+continues to defer until a later `turn_end` has no pending messages. Once native
+compaction is `compacting` or a continuation is `delivering`, newer interactive,
+RPC, or unrelated extension input supersedes the request, cancels any retry, and
+emits the continuation-skipped notification. The extension input emitted during
+this controller's own synchronous continuation delivery is exempt so it cannot
+cancel itself.
+
 If Pi rejects continuation dispatch synchronously, the extension retains the
 request and retries after 250 ms and 1,000 ms (three total attempts). Pi's
 extension API does not expose later asynchronous delivery failures, so those
