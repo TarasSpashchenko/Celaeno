@@ -1,0 +1,42 @@
+{
+  "name": "pi-smart-compaction",
+  "version": "0.1.0",
+  "description": "A Pi extension that lets the LLM compact context at a safe checkpoint and resume automatically",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "agent",
+    "compaction"
+  ],
+  "files": [
+    "extensions",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/smart-compaction.ts"
+    ]
+  },
+  "scripts": {
+    "test": "vitest --run",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test",
+    "pack:dry-run": "npm pack --dry-run",
+    "verify": "npm run check && npm run pack:dry-run && pi -e ./extensions/smart-compaction.ts --smart-compaction-continuation-prompt \"Resume.\" --list-models"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.84.1",
+    "typebox": "^1.3.7"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "0.84.1",
+    "@types/node": "24.12.4",
+    "typebox": "1.3.7",
+    "typescript": "5.9.3",
+    "vitest": "4.1.9"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

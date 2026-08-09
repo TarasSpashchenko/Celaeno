@@ -3,3 +3,7 @@
 /.claude/skills/
 /.agents/skills/
 /.claude/settings.local.json
+/.worktrees/
+/node_modules/
+/coverage/
+/*.tgz
