@@ -7,15 +7,30 @@ export interface SmartCompactionDetails {
   status: SmartCompactionStatus;
 }
 
-interface ActiveRequest {
-  phase: "scheduled" | "compacting";
+interface RequestBase {
   sessionId: string;
   continuationPrompt: string;
 }
 
+interface CompactionRequest extends RequestBase {
+  phase: "scheduled" | "compacting";
+}
+
+interface DeliveryRequest extends RequestBase {
+  phase: "delivering";
+  deliveryPrompt: string;
+  deliveryAttempts: number;
+  acceptedNotification?: string;
+  retryTimer?: ReturnType<typeof setTimeout>;
+}
+
+type ActiveRequest = CompactionRequest | DeliveryRequest;
+
 interface SmartCompactionParams {
   continuationPrompt: string;
 }
+
+const DELIVERY_RETRY_DELAYS_MS = [250, 1_000] as const;
 
 const TOOL_DESCRIPTION =
   "Schedule Pi's native context compaction for the end of the current turn and automatically resume afterward. Use this during long-running work when context has grown substantially and you have reached a safe semantic checkpoint. The required continuationPrompt is trimmed, stored with this request, and sent as the exact instruction for the next turn after successful compaction; make it self-contained by including the current objective, completed checkpoint, next action, and important constraints. Do not call at task start, during an unresolved operation, while awaiting critical results, or repeatedly. After calling, stop the current turn. Pi's automatic threshold compaction remains available as an emergency fallback.";
@@ -41,7 +56,10 @@ class SmartCompactionController {
 
   execute(ctx: ExtensionContext, continuationPrompt: string) {
     if (this.activeRequest) {
-      if (this.activeRequest.phase === "compacting") {
+      if (
+        this.activeRequest.phase === "compacting" ||
+        this.activeRequest.phase === "delivering"
+      ) {
         return toolResult(
           "compacting",
           "Smart compaction is already in progress. The task will resume automatically when it finishes.",
@@ -83,11 +101,20 @@ class SmartCompactionController {
     reason: "manual" | "threshold" | "overflow",
     ctx: ExtensionContext,
   ): void {
-    if (!this.activeRequest || reason === "manual") return;
+    if (
+      !this.activeRequest ||
+      reason === "manual" ||
+      this.activeRequest.phase === "delivering"
+    ) {
+      return;
+    }
     this.completeRequest(this.activeRequest, ctx);
   }
 
   invalidate(): void {
+    if (this.activeRequest?.phase === "delivering" && this.activeRequest.retryTimer) {
+      clearTimeout(this.activeRequest.retryTimer);
+    }
     this.activeRequest = undefined;
   }
 
@@ -99,6 +126,14 @@ class SmartCompactionController {
       );
     } catch {
       return false;
+    }
+  }
+
+  private pendingState(ctx: ExtensionContext): "clear" | "pending" | "stale" {
+    try {
+      return ctx.hasPendingMessages() ? "pending" : "clear";
+    } catch {
+      return "stale";
     }
   }
 
@@ -114,22 +149,94 @@ class SmartCompactionController {
     }
   }
 
-  private completeRequest(request: ActiveRequest, ctx: ExtensionContext): void {
+  private completeRequest(request: CompactionRequest, ctx: ExtensionContext): void {
     if (!this.isCurrentRequest(request, ctx)) return;
-    this.invalidate();
-    this.notify(ctx, "Smart compaction completed", "info");
-    this.pi.sendUserMessage(request.continuationPrompt, { deliverAs: "followUp" });
+    this.beginDelivery(
+      request,
+      ctx,
+      request.continuationPrompt,
+      "Smart compaction completed",
+    );
   }
 
   private failRequest(
-    request: ActiveRequest,
+    request: CompactionRequest,
     ctx: ExtensionContext,
     error: Error,
   ): void {
     if (!this.isCurrentRequest(request, ctx)) return;
-    this.invalidate();
     this.notify(ctx, `Smart compaction failed: ${error.message}`, "error");
-    this.pi.sendUserMessage(RECOVERY_PROMPT, { deliverAs: "followUp" });
+    this.beginDelivery(request, ctx, RECOVERY_PROMPT);
+  }
+
+  private beginDelivery(
+    request: CompactionRequest,
+    ctx: ExtensionContext,
+    deliveryPrompt: string,
+    acceptedNotification?: string,
+  ): void {
+    if (!this.isCurrentRequest(request, ctx)) return;
+    const deliveryRequest: DeliveryRequest = {
+      ...request,
+      phase: "delivering",
+      deliveryPrompt,
+      deliveryAttempts: 0,
+      acceptedNotification,
+    };
+    this.activeRequest = deliveryRequest;
+    this.attemptDelivery(deliveryRequest, ctx);
+  }
+
+  private attemptDelivery(request: DeliveryRequest, ctx: ExtensionContext): void {
+    if (!this.isCurrentRequest(request, ctx)) return;
+
+    const pendingState = this.pendingState(ctx);
+    if (pendingState === "pending") {
+      this.invalidate();
+      this.notify(
+        ctx,
+        "Smart compaction continuation skipped because newer messages are pending",
+        "info",
+      );
+      return;
+    }
+    if (pendingState === "stale") {
+      this.invalidate();
+      return;
+    }
+
+    try {
+      this.pi.sendUserMessage(request.deliveryPrompt, { deliverAs: "followUp" });
+    } catch (error) {
+      request.deliveryAttempts += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      const retryDelay = DELIVERY_RETRY_DELAYS_MS[request.deliveryAttempts - 1];
+      if (retryDelay === undefined) {
+        this.invalidate();
+        this.notify(
+          ctx,
+          `Smart compaction continuation delivery failed after 3 attempts: ${message}`,
+          "error",
+        );
+        return;
+      }
+
+      this.notify(
+        ctx,
+        `Smart compaction continuation delivery failed: ${message}. Retrying automatically.`,
+        "error",
+      );
+      request.retryTimer = setTimeout(() => {
+        request.retryTimer = undefined;
+        this.attemptDelivery(request, ctx);
+      }, retryDelay);
+      return;
+    }
+
+    this.invalidate();
+    if (request.acceptedNotification) {
+      this.notify(ctx, request.acceptedNotification, "info");
+    }
   }
 }
 

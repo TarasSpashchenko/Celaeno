@@ -290,6 +290,280 @@ describe("smart-compaction tool", () => {
     });
   });
 
+  it("lets newer pending messages supersede continuation after compaction", async () => {
+    const harness = setup();
+    const ctx = harness.createContext();
+    await harness.executeTool(ctx, "Stale continuation.");
+    await harness.emit("turn_end", ctx);
+    harness.setPendingMessages(true);
+
+    harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+      summary: "summary",
+      firstKeptEntryId: "entry-1",
+      tokensBefore: 100_000,
+    });
+
+    expect(harness.sendUserMessage).not.toHaveBeenCalled();
+    expect(harness.notify).toHaveBeenCalledWith(
+      "Smart compaction continuation skipped because newer messages are pending",
+      "info",
+    );
+    await expect(harness.executeTool(ctx)).resolves.toMatchObject({
+      details: { status: "scheduled" },
+    });
+  });
+
+  it("lets newer pending messages supersede recovery after compaction fails", async () => {
+    const harness = setup();
+    const ctx = harness.createContext();
+    await harness.executeTool(ctx);
+    await harness.emit("turn_end", ctx);
+    harness.setPendingMessages(true);
+
+    harness.compact.mock.calls[0]?.[0]?.onError?.(new Error("Nothing to compact"));
+
+    expect(harness.sendUserMessage).not.toHaveBeenCalled();
+    expect(harness.notify).toHaveBeenCalledWith(
+      "Smart compaction continuation skipped because newer messages are pending",
+      "info",
+    );
+  });
+
+  it("retries a transient delivery failure without replacing the request", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage
+        .mockImplementationOnce(() => {
+          throw new Error("dispatch unavailable");
+        })
+        .mockImplementationOnce(() => undefined);
+      await harness.executeTool(ctx, "Original continuation.");
+      await harness.emit("turn_end", ctx);
+
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+      await expect(harness.executeTool(ctx)).resolves.toMatchObject({
+        details: { status: "compacting" },
+      });
+      expect(harness.notify).not.toHaveBeenCalledWith(
+        "Smart compaction completed",
+        "info",
+      );
+
+      await vi.advanceTimersByTimeAsync(249);
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
+        "Original continuation.",
+        { deliverAs: "followUp" },
+      );
+      expect(harness.notify).toHaveBeenCalledWith("Smart compaction completed", "info");
+      await expect(harness.executeTool(ctx)).resolves.toMatchObject({
+        details: { status: "scheduled" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses increasing bounded delays before a third successful delivery", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage
+        .mockImplementationOnce(() => {
+          throw new Error("first unavailable");
+        })
+        .mockImplementationOnce(() => {
+          throw new Error("second unavailable");
+        })
+        .mockImplementationOnce(() => undefined);
+      await harness.executeTool(ctx, "Retry after both failures.");
+      await harness.emit("turn_end", ctx);
+
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(3);
+      expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
+        "Retry after both failures.",
+        { deliverAs: "followUp" },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a scheduled retry when newer messages become pending", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage.mockImplementationOnce(() => {
+        throw new Error("dispatch unavailable");
+      });
+      await harness.executeTool(ctx);
+      await harness.emit("turn_end", ctx);
+
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+      harness.setPendingMessages(true);
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+      expect(harness.notify).toHaveBeenCalledWith(
+        "Smart compaction continuation skipped because newer messages are pending",
+        "info",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops after three failed deliveries and permits a fresh request", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage.mockImplementation(() => {
+        throw new Error("dispatch unavailable");
+      });
+      await harness.executeTool(ctx);
+      await harness.emit("turn_end", ctx);
+
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(3);
+      expect(harness.notify).toHaveBeenCalledWith(
+        "Smart compaction continuation delivery failed after 3 attempts: dispatch unavailable",
+        "error",
+      );
+      await expect(harness.executeTool(ctx)).resolves.toMatchObject({
+        details: { status: "scheduled" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a scheduled retry on session shutdown", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage.mockImplementation(() => {
+        throw new Error("dispatch unavailable");
+      });
+      await harness.executeTool(ctx);
+      await harness.emit("turn_end", ctx);
+
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+      await harness.emit("session_shutdown", ctx, {
+        type: "session_shutdown",
+        reason: "reload",
+      });
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries the fixed recovery prompt after a transient delivery failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage
+        .mockImplementationOnce(() => {
+          throw new Error("dispatch unavailable");
+        })
+        .mockImplementationOnce(() => undefined);
+      await harness.executeTool(ctx);
+      await harness.emit("turn_end", ctx);
+
+      harness.compact.mock.calls[0]?.[0]?.onError?.(new Error("Nothing to compact"));
+      expect(harness.sendUserMessage).toHaveBeenCalledWith(RECOVERY_PROMPT, {
+        deliverAs: "followUp",
+      });
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(harness.sendUserMessage).toHaveBeenLastCalledWith(RECOVERY_PROMPT, {
+        deliverAs: "followUp",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["threshold", "overflow"] as const)(
+    "does not let a late manual callback duplicate retry delivery after %s compaction",
+    async (reason) => {
+      vi.useFakeTimers();
+      try {
+        const harness = setup();
+        const ctx = harness.createContext();
+        harness.sendUserMessage
+          .mockImplementationOnce(() => {
+            throw new Error("dispatch unavailable");
+          })
+          .mockImplementationOnce(() => undefined);
+        await harness.executeTool(ctx, "Automatic compaction continuation.");
+        await harness.emit("turn_end", ctx);
+        const manualOptions = harness.compact.mock.calls[0]?.[0];
+
+        await harness.emit("session_compact", ctx, sessionCompactEvent(reason));
+        manualOptions?.onComplete?.({
+          summary: "late manual callback",
+          firstKeptEntryId: "entry-1",
+          tokensBefore: 100_000,
+        });
+        await vi.advanceTimersByTimeAsync(250);
+
+        expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+        expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
+          "Automatic compaction continuation.",
+          { deliverAs: "followUp" },
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("continues truthfully after native compaction fails", async () => {
     const harness = setup();
     const ctx = harness.createContext();
