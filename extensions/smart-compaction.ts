@@ -51,6 +51,7 @@ function toolResult(status: SmartCompactionStatus, text: string) {
 
 class SmartCompactionController {
   private activeRequest: ActiveRequest | undefined;
+  private isDispatchingDelivery = false;
 
   constructor(private readonly pi: ExtensionAPI) {}
 
@@ -80,16 +81,13 @@ class SmartCompactionController {
   }
 
   onTurnEnd(ctx: ExtensionContext): void {
-    if (!this.activeRequest || this.activeRequest.phase !== "scheduled") return;
+    const request = this.activeRequest;
+    if (!request || request.phase !== "scheduled") return;
 
-    if (ctx.sessionManager.getSessionId() !== this.activeRequest.sessionId) {
-      this.invalidate();
-      return;
-    }
+    if (!this.validateCurrentRequest(request, ctx)) return;
 
     if (ctx.hasPendingMessages()) return;
 
-    const request = this.activeRequest;
     request.phase = "compacting";
     ctx.compact({
       onComplete: () => this.completeRequest(request, ctx),
@@ -108,19 +106,10 @@ class SmartCompactionController {
       if (request.deliveryPrompt !== RECOVERY_PROMPT || request.acceptedNotification) {
         return;
       }
-      if (!this.isCurrentRequest(request, ctx)) {
-        if (this.activeRequest === request) this.invalidate();
-        return;
-      }
+      if (!this.validateCurrentRequest(request, ctx)) return;
 
-      const successfulRequest: CompactionRequest = {
-        phase: "compacting",
-        sessionId: request.sessionId,
-        continuationPrompt: request.continuationPrompt,
-      };
-      this.invalidate();
-      this.activeRequest = successfulRequest;
-      this.completeRequest(successfulRequest, ctx);
+      request.deliveryPrompt = request.continuationPrompt;
+      request.acceptedNotification = "Smart compaction completed";
       return;
     }
 
@@ -145,6 +134,12 @@ class SmartCompactionController {
     }
   }
 
+  private validateCurrentRequest(request: ActiveRequest, ctx: ExtensionContext): boolean {
+    if (this.isCurrentRequest(request, ctx)) return true;
+    if (this.activeRequest === request) this.invalidate();
+    return false;
+  }
+
   private pendingState(ctx: ExtensionContext): "clear" | "pending" | "stale" {
     try {
       return ctx.hasPendingMessages() ? "pending" : "clear";
@@ -164,6 +159,26 @@ class SmartCompactionController {
     }
   }
 
+  onInput(
+    source: "interactive" | "rpc" | "extension",
+    ctx: ExtensionContext,
+  ): void {
+    if (source === "extension" && this.isDispatchingDelivery) return;
+    if (
+      !this.activeRequest ||
+      this.activeRequest.phase === "scheduled"
+    ) {
+      return;
+    }
+
+    this.invalidate();
+    this.notify(
+      ctx,
+      "Smart compaction continuation skipped because newer messages are pending",
+      "info",
+    );
+  }
+
   private notify(
     ctx: ExtensionContext,
     message: string,
@@ -177,7 +192,7 @@ class SmartCompactionController {
   }
 
   private completeRequest(request: CompactionRequest, ctx: ExtensionContext): void {
-    if (!this.isCurrentRequest(request, ctx)) return;
+    if (!this.validateCurrentRequest(request, ctx)) return;
     this.beginDelivery(
       request,
       ctx,
@@ -189,10 +204,10 @@ class SmartCompactionController {
   private failRequest(
     request: CompactionRequest,
     ctx: ExtensionContext,
-    error: Error,
+    error: unknown,
   ): void {
-    if (!this.isCurrentRequest(request, ctx)) return;
-    this.notify(ctx, `Smart compaction failed: ${error.message}`, "error");
+    if (!this.validateCurrentRequest(request, ctx)) return;
+    this.notify(ctx, `Smart compaction failed: ${this.deliveryErrorMessage(error)}`, "error");
     this.beginDelivery(request, ctx, RECOVERY_PROMPT);
   }
 
@@ -215,10 +230,7 @@ class SmartCompactionController {
   }
 
   private attemptDelivery(request: DeliveryRequest, ctx: ExtensionContext): void {
-    if (!this.isCurrentRequest(request, ctx)) {
-      if (this.activeRequest === request) this.invalidate();
-      return;
-    }
+    if (!this.validateCurrentRequest(request, ctx)) return;
 
     const pendingState = this.pendingState(ctx);
     if (pendingState === "pending") {
@@ -235,11 +247,22 @@ class SmartCompactionController {
       return;
     }
 
+    let dispatchFailed = false;
+    let dispatchError: unknown;
+    this.isDispatchingDelivery = true;
     try {
       this.pi.sendUserMessage(request.deliveryPrompt, { deliverAs: "followUp" });
     } catch (error) {
+      dispatchFailed = true;
+      dispatchError = error;
+    } finally {
+      this.isDispatchingDelivery = false;
+    }
+
+    if (dispatchFailed) {
+      if (!this.validateCurrentRequest(request, ctx)) return;
       request.deliveryAttempts += 1;
-      const message = this.deliveryErrorMessage(error);
+      const message = this.deliveryErrorMessage(dispatchError);
       const retryDelay = DELIVERY_RETRY_DELAYS_MS[request.deliveryAttempts - 1];
       if (retryDelay === undefined) {
         this.invalidate();
@@ -263,6 +286,7 @@ class SmartCompactionController {
       return;
     }
 
+    if (!this.validateCurrentRequest(request, ctx)) return;
     this.invalidate();
     if (request.acceptedNotification) {
       this.notify(ctx, request.acceptedNotification, "info");
@@ -306,9 +330,7 @@ export function activateSmartCompaction(pi: ExtensionAPI): void {
   pi.on("session_compact", (event, ctx) =>
     controller.onSessionCompact(event.reason, ctx),
   );
-  pi.on("input", (event) => {
-    if (event.source !== "extension") controller.invalidate();
-  });
+  pi.on("input", (event, ctx) => controller.onInput(event.source, ctx));
   pi.on("session_start", () => controller.invalidate());
   pi.on("session_shutdown", () => controller.invalidate());
   pi.on("session_tree", () => controller.invalidate());
