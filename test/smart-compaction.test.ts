@@ -501,6 +501,227 @@ describe("smart-compaction tool", () => {
     }
   });
 
+  it("cancels a delivery retry when newer interactive input arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage.mockImplementationOnce(() => {
+        throw new Error("dispatch unavailable");
+      });
+      await harness.executeTool(ctx, "Stale continuation.");
+      await harness.emit("turn_end", ctx);
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+
+      const inputHandler = harness.handlers.get("input");
+      expect(inputHandler).toEqual(expect.any(Function));
+      await inputHandler?.(
+        {
+          type: "input",
+          text: "Take a different direction.",
+          source: "interactive",
+        },
+        ctx,
+      );
+      harness.setPendingMessages(false);
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+      await expect(harness.executeTool(ctx)).resolves.toMatchObject({
+        details: { status: "scheduled" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not cancel a delivery retry for extension input", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage
+        .mockImplementationOnce(() => {
+          throw new Error("dispatch unavailable");
+        })
+        .mockImplementationOnce(() => undefined);
+      await harness.executeTool(ctx, "Continue after extension input.");
+      await harness.emit("turn_end", ctx);
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+
+      const inputHandler = harness.handlers.get("input");
+      expect(inputHandler).toEqual(expect.any(Function));
+      expect(
+        await inputHandler?.(
+          {
+            type: "input",
+            text: "Extension continuation.",
+            source: "extension",
+          },
+          ctx,
+        ),
+      ).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+      expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
+        "Continue after extension input.",
+        { deliverAs: "followUp" },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("invalidates a retry when its session changes", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage.mockImplementationOnce(() => {
+        throw new Error("dispatch unavailable");
+      });
+      await harness.executeTool(ctx);
+      await harness.emit("turn_end", ctx);
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+      vi.spyOn(ctx.sessionManager, "getSessionId").mockReturnValue("session-b");
+
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+      await expect(harness.executeTool(ctx)).resolves.toMatchObject({
+        details: { status: "scheduled" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("invalidates a retry when its session can no longer be read", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      harness.sendUserMessage.mockImplementationOnce(() => {
+        throw new Error("dispatch unavailable");
+      });
+      await harness.executeTool(ctx);
+      await harness.emit("turn_end", ctx);
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+      vi.spyOn(ctx.sessionManager, "getSessionId").mockImplementation(() => {
+        throw new Error("session unavailable");
+      });
+
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+      await expect(harness.executeTool(harness.createContext("session-b"))).resolves.toMatchObject({
+        details: { status: "scheduled" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["threshold", "overflow"] as const)(
+    "replaces waiting recovery delivery when %s compaction succeeds",
+    async (reason) => {
+      vi.useFakeTimers();
+      try {
+        const harness = setup();
+        const ctx = harness.createContext();
+        harness.sendUserMessage
+          .mockImplementationOnce(() => {
+            throw new Error("dispatch unavailable");
+          })
+          .mockImplementationOnce(() => undefined);
+        await harness.executeTool(ctx, "Original successful continuation.");
+        await harness.emit("turn_end", ctx);
+        const manualOptions = harness.compact.mock.calls[0]?.[0];
+
+        manualOptions?.onError?.(new Error("manual compaction failed"));
+        await harness.emit("session_compact", ctx, sessionCompactEvent(reason));
+        manualOptions?.onComplete?.({
+          summary: "late manual callback",
+          firstKeptEntryId: "entry-1",
+          tokensBefore: 100_000,
+        });
+        await vi.advanceTimersByTimeAsync(250);
+
+        expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+        expect(harness.sendUserMessage).toHaveBeenNthCalledWith(
+          1,
+          RECOVERY_PROMPT,
+          { deliverAs: "followUp" },
+        );
+        expect(harness.sendUserMessage).toHaveBeenLastCalledWith(
+          "Original successful continuation.",
+          { deliverAs: "followUp" },
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("retries after a hostile synchronous delivery error", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      const hostileError = Object.create(Error.prototype, {
+        message: {
+          configurable: true,
+          get() {
+            throw new Error("message unavailable");
+          },
+        },
+        toString: {
+          configurable: true,
+          value() {
+            throw new Error("string conversion unavailable");
+          },
+        },
+      }) as Error;
+      harness.sendUserMessage
+        .mockImplementationOnce(() => {
+          throw hostileError;
+        })
+        .mockImplementationOnce(() => undefined);
+      await harness.executeTool(ctx);
+      await harness.emit("turn_end", ctx);
+
+      expect(() =>
+        harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+          summary: "summary",
+          firstKeptEntryId: "entry-1",
+          tokensBefore: 100_000,
+        }),
+      ).not.toThrow();
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("retries the fixed recovery prompt after a transient delivery failure", async () => {
     vi.useFakeTimers();
     try {

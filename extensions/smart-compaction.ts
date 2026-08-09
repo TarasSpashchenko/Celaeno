@@ -101,14 +101,30 @@ class SmartCompactionController {
     reason: "manual" | "threshold" | "overflow",
     ctx: ExtensionContext,
   ): void {
-    if (
-      !this.activeRequest ||
-      reason === "manual" ||
-      this.activeRequest.phase === "delivering"
-    ) {
+    const request = this.activeRequest;
+    if (!request || reason === "manual") return;
+
+    if (request.phase === "delivering") {
+      if (request.deliveryPrompt !== RECOVERY_PROMPT || request.acceptedNotification) {
+        return;
+      }
+      if (!this.isCurrentRequest(request, ctx)) {
+        if (this.activeRequest === request) this.invalidate();
+        return;
+      }
+
+      const successfulRequest: CompactionRequest = {
+        phase: "compacting",
+        sessionId: request.sessionId,
+        continuationPrompt: request.continuationPrompt,
+      };
+      this.invalidate();
+      this.activeRequest = successfulRequest;
+      this.completeRequest(successfulRequest, ctx);
       return;
     }
-    this.completeRequest(this.activeRequest, ctx);
+
+    this.completeRequest(request, ctx);
   }
 
   invalidate(): void {
@@ -134,6 +150,17 @@ class SmartCompactionController {
       return ctx.hasPendingMessages() ? "pending" : "clear";
     } catch {
       return "stale";
+    }
+  }
+
+  private deliveryErrorMessage(error: unknown): string {
+    try {
+      if (error instanceof Error && typeof error.message === "string") {
+        return error.message;
+      }
+      return String(error);
+    } catch {
+      return "unknown error";
     }
   }
 
@@ -188,7 +215,10 @@ class SmartCompactionController {
   }
 
   private attemptDelivery(request: DeliveryRequest, ctx: ExtensionContext): void {
-    if (!this.isCurrentRequest(request, ctx)) return;
+    if (!this.isCurrentRequest(request, ctx)) {
+      if (this.activeRequest === request) this.invalidate();
+      return;
+    }
 
     const pendingState = this.pendingState(ctx);
     if (pendingState === "pending") {
@@ -209,7 +239,7 @@ class SmartCompactionController {
       this.pi.sendUserMessage(request.deliveryPrompt, { deliverAs: "followUp" });
     } catch (error) {
       request.deliveryAttempts += 1;
-      const message = error instanceof Error ? error.message : String(error);
+      const message = this.deliveryErrorMessage(error);
       const retryDelay = DELIVERY_RETRY_DELAYS_MS[request.deliveryAttempts - 1];
       if (retryDelay === undefined) {
         this.invalidate();
@@ -276,6 +306,9 @@ export function activateSmartCompaction(pi: ExtensionAPI): void {
   pi.on("session_compact", (event, ctx) =>
     controller.onSessionCompact(event.reason, ctx),
   );
+  pi.on("input", (event) => {
+    if (event.source !== "extension") controller.invalidate();
+  });
   pi.on("session_start", () => controller.invalidate());
   pi.on("session_shutdown", () => controller.invalidate());
   pi.on("session_tree", () => controller.invalidate());
