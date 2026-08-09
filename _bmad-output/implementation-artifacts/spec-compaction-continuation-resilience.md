@@ -82,7 +82,7 @@ Pi exposes pending queue count synchronously, but `ExtensionAPI.sendUserMessage(
 **Delivery state and retries**
 
 - Central delivery gate owns identity, queue precedence, attempts, and timer cleanup.
-  [`smart-compaction.ts:232`](../../extensions/smart-compaction.ts#L232)
+  [`smart-compaction.ts:257`](../../extensions/smart-compaction.ts#L257)
 
 - Delivery state records the selected prompt and bounded retry ownership.
   [`smart-compaction.ts:19`](../../extensions/smart-compaction.ts#L19)
@@ -90,21 +90,21 @@ Pi exposes pending queue count synchronously, but `ExtensionAPI.sendUserMessage(
 **New input and compaction races**
 
 - External Pi input cancels stale extension delivery without intercepting normal processing.
-  [`smart-compaction.ts:333`](../../extensions/smart-compaction.ts#L333)
+  [`smart-compaction.ts:364`](../../extensions/smart-compaction.ts#L364)
 
 - Automatic compaction success supersedes a recovery retry while preserving original continuation.
-  [`smart-compaction.ts:98`](../../extensions/smart-compaction.ts#L98)
+  [`smart-compaction.ts:109`](../../extensions/smart-compaction.ts#L109)
 
 **Behavioral evidence**
 
 - Input consumption and drained-queue behavior prevent stale retry delivery.
-  [`smart-compaction.test.ts:504`](../../test/smart-compaction.test.ts#L504)
+  [`smart-compaction.test.ts:525`](../../test/smart-compaction.test.ts#L525)
 
 - Session changes clear delivery state and permit future requests.
-  [`smart-compaction.test.ts:716`](../../test/smart-compaction.test.ts#L716)
+  [`smart-compaction.test.ts:784`](../../test/smart-compaction.test.ts#L784)
 
 - Reverse automatic-compaction races cannot release the obsolete recovery retry.
-  [`smart-compaction.test.ts:774`](../../test/smart-compaction.test.ts#L774)
+  [`smart-compaction.test.ts:842`](../../test/smart-compaction.test.ts#L842)
 
 - Public documentation states precedence, retry timing, and Pi's asynchronous boundary.
   [`README.md:23`](../../README.md#L23)
