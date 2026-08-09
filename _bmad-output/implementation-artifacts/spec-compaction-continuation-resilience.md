@@ -2,7 +2,7 @@
 title: 'Compaction Continuation Resilience'
 type: 'bugfix'
 created: '2026-08-09'
-status: 'in-review'
+status: 'done'
 review_loop_iteration: 0
 baseline_commit: '1209389f47d2b6644badf6c2748df545d69c6f69'
 context:
@@ -76,3 +76,35 @@ Pi exposes pending queue count synchronously, but `ExtensionAPI.sendUserMessage(
 - `npm run typecheck` -- expected: discriminated request state compiles.
 - `npm run verify` -- expected: tests, package validation, and Pi load smoke pass.
 - `git diff --check 1209389f47d2b6644badf6c2748df545d69c6f69...HEAD` -- expected: no whitespace errors.
+
+## Suggested Review Order
+
+**Delivery state and retries**
+
+- Central delivery gate owns identity, queue precedence, attempts, and timer cleanup.
+  [`smart-compaction.ts:217`](../../extensions/smart-compaction.ts#L217)
+
+- Delivery state records the selected prompt and bounded retry ownership.
+  [`smart-compaction.ts:19`](../../extensions/smart-compaction.ts#L19)
+
+**New input and compaction races**
+
+- External Pi input cancels stale extension delivery without intercepting normal processing.
+  [`smart-compaction.ts:309`](../../extensions/smart-compaction.ts#L309)
+
+- Automatic compaction success supersedes a recovery retry while preserving original continuation.
+  [`smart-compaction.ts:100`](../../extensions/smart-compaction.ts#L100)
+
+**Behavioral evidence**
+
+- Input consumption and drained-queue behavior prevent stale retry delivery.
+  [`smart-compaction.test.ts:504`](../../test/smart-compaction.test.ts#L504)
+
+- Session changes clear delivery state and permit future requests.
+  [`smart-compaction.test.ts:584`](../../test/smart-compaction.test.ts#L584)
+
+- Reverse automatic-compaction races cannot release the obsolete recovery retry.
+  [`smart-compaction.test.ts:643`](../../test/smart-compaction.test.ts#L643)
+
+- Public documentation states precedence, retry timing, and Pi's asynchronous boundary.
+  [`README.md:23`](../../README.md#L23)
