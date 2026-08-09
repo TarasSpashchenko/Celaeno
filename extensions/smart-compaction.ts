@@ -24,6 +24,11 @@ interface DeliveryRequest extends RequestBase {
   retryTimer?: ReturnType<typeof setTimeout>;
 }
 
+interface DeliveryInputMarker {
+  request: DeliveryRequest;
+  prompt: string;
+}
+
 type ActiveRequest = CompactionRequest | DeliveryRequest;
 
 interface SmartCompactionParams {
@@ -52,7 +57,7 @@ function toolResult(status: SmartCompactionStatus, text: string) {
 
 class SmartCompactionController {
   private activeRequest: ActiveRequest | undefined;
-  private isDispatchingDelivery = false;
+  private deliveryInputMarker: DeliveryInputMarker | undefined;
 
   constructor(private readonly pi: ExtensionAPI) {}
 
@@ -123,10 +128,14 @@ class SmartCompactionController {
   }
 
   invalidate(): void {
-    if (this.activeRequest?.phase === "delivering" && this.activeRequest.retryTimer) {
-      clearTimeout(this.activeRequest.retryTimer);
+    const request = this.activeRequest;
+    if (request?.phase === "delivering" && request.retryTimer) {
+      clearTimeout(request.retryTimer);
     }
     this.activeRequest = undefined;
+    if (this.deliveryInputMarker?.request === request) {
+      this.deliveryInputMarker = undefined;
+    }
   }
 
   private isCurrentRequest(request: ActiveRequest, ctx: ExtensionContext): boolean {
@@ -167,9 +176,19 @@ class SmartCompactionController {
 
   onInput(
     source: "interactive" | "rpc" | "extension",
+    text: string,
     ctx: ExtensionContext,
   ): void {
-    if (source === "extension" && this.isDispatchingDelivery) return;
+    const marker = this.deliveryInputMarker;
+    if (
+      source === "extension" &&
+      marker &&
+      marker.request === this.activeRequest &&
+      marker.prompt === text
+    ) {
+      this.deliveryInputMarker = undefined;
+      return;
+    }
     if (
       !this.activeRequest ||
       this.activeRequest.phase === "scheduled"
@@ -255,14 +274,20 @@ class SmartCompactionController {
 
     let dispatchFailed = false;
     let dispatchError: unknown;
-    this.isDispatchingDelivery = true;
+    const marker: DeliveryInputMarker = {
+      request,
+      prompt: request.deliveryPrompt,
+    };
+    this.deliveryInputMarker = marker;
     try {
       this.pi.sendUserMessage(request.deliveryPrompt, { deliverAs: "followUp" });
     } catch (error) {
       dispatchFailed = true;
       dispatchError = error;
     } finally {
-      this.isDispatchingDelivery = false;
+      if (this.deliveryInputMarker === marker) {
+        this.deliveryInputMarker = undefined;
+      }
     }
 
     if (dispatchFailed) {
@@ -336,7 +361,7 @@ export function activateSmartCompaction(pi: ExtensionAPI): void {
   pi.on("session_compact", (event, ctx) =>
     controller.onSessionCompact(event.reason, ctx),
   );
-  pi.on("input", (event, ctx) => controller.onInput(event.source, ctx));
+  pi.on("input", (event, ctx) => controller.onInput(event.source, event.text, ctx));
   pi.on("session_start", () => controller.invalidate());
   pi.on("session_shutdown", () => controller.invalidate());
   pi.on("session_tree", () => controller.invalidate());

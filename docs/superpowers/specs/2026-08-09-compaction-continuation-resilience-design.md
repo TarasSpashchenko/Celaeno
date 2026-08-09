@@ -42,8 +42,9 @@ first accepted prompt and pending-message deferral remain authoritative. Once a
 request is `compacting` or `delivering`, newer interactive, RPC, or unrelated
 extension input invalidates it and its retry timer with the same informational
 supersession notification. The controller tracks its synchronous
-`sendUserMessage()` window and exempts only the extension input emitted by that
-delivery, preventing self-cancellation without exempting later unrelated
+`sendUserMessage()` window with a one-shot marker for the exact active delivery
+request and dispatched prompt. It consumes only one matching extension input,
+preventing self-cancellation without exempting mismatched or later unrelated
 extension input.
 
 If the context is stale and the pending-state query throws, treat the request as no longer deliverable and invalidate it without sending.

@@ -620,7 +620,7 @@ describe("smart-compaction tool", () => {
       inputResult = inputHandler?.(
         {
           type: "input",
-          text: "Controller continuation.",
+          text: "Continue after compaction.",
           source: "extension",
         },
         ctx,
@@ -641,6 +641,54 @@ describe("smart-compaction tool", () => {
       "Smart compaction continuation skipped because newer messages are pending",
       "info",
     );
+  });
+
+  it("supersedes delivery when an unrelated extension input follows its own input", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = setup();
+      const ctx = harness.createContext();
+      const inputHandler = harness.handlers.get("input");
+      harness.sendUserMessage.mockImplementation(() => {
+        inputHandler?.(
+          {
+            type: "input",
+            text: "Continue after compaction.",
+            source: "extension",
+          },
+          ctx,
+        );
+        inputHandler?.(
+          {
+            type: "input",
+            text: "Unrelated extension input.",
+            source: "extension",
+          },
+          ctx,
+        );
+        throw new Error("dispatch unavailable");
+      });
+      await harness.executeTool(ctx, "Continue after compaction.");
+      await harness.emit("turn_end", ctx);
+
+      harness.compact.mock.calls[0]?.[0]?.onComplete?.({
+        summary: "summary",
+        firstKeptEntryId: "entry-1",
+        tokensBefore: 100_000,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(harness.sendUserMessage).toHaveBeenCalledOnce();
+      expect(harness.notify).toHaveBeenCalledWith(
+        "Smart compaction continuation skipped because newer messages are pending",
+        "info",
+      );
+      await expect(harness.executeTool(ctx)).resolves.toMatchObject({
+        details: { status: "scheduled" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a scheduled first prompt through input and pending deferral", async () => {

@@ -26,8 +26,9 @@ continues to defer until a later `turn_end` has no pending messages. Once native
 compaction is `compacting` or a continuation is `delivering`, newer interactive,
 RPC, or unrelated extension input supersedes the request, cancels any retry, and
 emits the continuation-skipped notification. The extension input emitted during
-this controller's own synchronous continuation delivery is exempt so it cannot
-cancel itself.
+this controller's own synchronous continuation delivery is exempt only once
+when it matches the active delivery request and dispatched prompt, so it cannot
+cancel itself while unrelated extension input still supersedes the request.
 
 If Pi rejects continuation dispatch synchronously, the extension retains the
 request and retries after 250 ms and 1,000 ms (three total attempts). Pi's
