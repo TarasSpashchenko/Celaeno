@@ -17,6 +17,15 @@ after Pi finishes compacting.
    `continuationPrompt` as a follow-up user message so it starts the next agent
    turn safely.
 
+The extension checks Pi's queued steering and follow-up messages again before
+every continuation attempt. Newer queued input takes precedence, so the stored
+continuation or recovery prompt is skipped instead of competing with it.
+
+If Pi rejects continuation dispatch synchronously, the extension retains the
+request and retries after 250 ms and 1,000 ms (three total attempts). Pi's
+extension API does not expose later asynchronous delivery failures, so those
+cannot be detected or retried by this package.
+
 The extension does not implement its own summarizer and does not disable Pi's
 automatic threshold or overflow compaction. Native automatic compaction remains
 an emergency fallback. If threshold or overflow compaction finishes while a
