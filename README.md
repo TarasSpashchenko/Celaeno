@@ -81,10 +81,15 @@ variable, or built-in success prompt.
 
 ## When the LLM should use the tool
 
-Use `smart-compaction` during a long task after completing a coherent step,
-saving important artifacts or results, and leaving a clear next action. Do not
-use it at task start, in the middle of an edit or unresolved operation, while
-waiting for critical results, or repeatedly.
+Use `smart-compaction` at every completed milestone of a long task, rather than
+saving it for the point where context is nearly full. A milestone is finished
+work whose details are no longer needed: the step is complete, its results are
+persisted, and the next action is clear. Compacting there discards the stale
+tool output, file contents, and abandoned approaches that the rest of the task
+does not need.
+
+Do not use it at task start, in the middle of an edit or unresolved operation,
+while waiting for critical results, or twice for the same milestone.
 
 The LLM must call `smart-compaction` alone in its final tool batch and must not
 start more work afterward. Pi's batch-level termination signal cannot enforce

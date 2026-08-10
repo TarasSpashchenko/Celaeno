@@ -39,7 +39,7 @@ const DELIVERY_RETRY_DELAYS_MS = [250, 1_000] as const;
 const DELIVERY_ATTEMPT_LIMIT = DELIVERY_RETRY_DELAYS_MS.length + 1;
 
 const TOOL_DESCRIPTION =
-  "Schedule Pi's native context compaction for the end of the current turn and automatically resume afterward. Use this during long-running work when context has grown substantially and you have reached a safe semantic checkpoint. The required continuationPrompt is trimmed, stored with this request, and sent as the exact instruction for the next turn after successful compaction; make it self-contained by including the current objective, completed checkpoint, next action, and important constraints. Do not call at task start, during an unresolved operation, while awaiting critical results, or repeatedly. After calling, stop the current turn. Pi's automatic threshold compaction remains available as an emergency fallback.";
+  "Compact context at a milestone, then resume automatically. Call at every completed milestone — step done, results persisted, next action clear — not just when context is nearly full; it drops stale tool output, file contents, and dead ends. The required continuationPrompt is trimmed and sent verbatim as the next turn; make it self-contained (current objective, checkpoint reached, next action, constraints) — unpersisted, unrestated detail is lost. Call alone, then stop the turn. Never at task start, mid-operation, while awaiting needed results, or twice for one milestone.";
 
 const SCHEDULED_MESSAGE =
   "Smart compaction is scheduled for the end of this turn. Stop here; the task will resume automatically after compaction.";
@@ -333,12 +333,11 @@ export function activateSmartCompaction(pi: ExtensionAPI): void {
     label: "Smart Compaction",
     description: TOOL_DESCRIPTION,
     promptSnippet:
-      "smart-compaction: compact at a coherent checkpoint and resume with your supplied prompt",
+      "smart-compaction: at each completed milestone, compact away stale context and resume with your supplied prompt",
     promptGuidelines: [
-      "Use smart-compaction proactively during long autonomous tasks at a stable checkpoint before context pressure becomes critical.",
-      "Set continuationPrompt to the exact self-contained instruction for the next turn, including the current objective, completed checkpoint, next action, and important constraints.",
-      "Before calling smart-compaction, complete the current coherent step and persist important state; call it alone and do not begin new work afterward.",
-      "Do not call smart-compaction at task start, in the middle of an operation, or repeatedly.",
+      "Call smart-compaction at every completed milestone of a long task — step done, results persisted, next action clear — not only when context is nearly full; discarding stale detail keeps the remaining context relevant.",
+      "Set continuationPrompt to a self-contained instruction for the next turn — objective, checkpoint, next action, constraints; unpersisted, unrestated detail is lost.",
+      "Never call it at task start, mid-operation, while awaiting needed results, or twice for one milestone; call it alone and start no work afterward.",
     ],
     parameters: Type.Object(
       {
