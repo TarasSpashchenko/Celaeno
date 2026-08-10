@@ -130,13 +130,12 @@ describe("smart-compaction tool", () => {
     expect(tool.description).toContain("current objective");
     expect(tool.description).toContain("next action");
     expect(tool.promptSnippet).toBe(
-      "smart-compaction: compact at a coherent checkpoint and resume with your supplied prompt",
+      "smart-compaction: at each completed milestone, compact away stale context and resume with your supplied prompt",
     );
     expect(tool.promptGuidelines).toEqual([
-      "Use smart-compaction proactively during long autonomous tasks at a stable checkpoint before context pressure becomes critical.",
-      "Set continuationPrompt to the exact self-contained instruction for the next turn, including the current objective, completed checkpoint, next action, and important constraints.",
-      "Before calling smart-compaction, complete the current coherent step and persist important state; call it alone and do not begin new work afterward.",
-      "Do not call smart-compaction at task start, in the middle of an operation, or repeatedly.",
+      "Call smart-compaction at every completed milestone of a long task — step done, results persisted, next action clear — not only when context is nearly full; discarding stale detail keeps the remaining context relevant.",
+      "Set continuationPrompt to a self-contained instruction for the next turn — objective, checkpoint, next action, constraints; unpersisted, unrestated detail is lost.",
+      "Never call it at task start, mid-operation, while awaiting needed results, or twice for one milestone; call it alone and start no work afterward.",
     ]);
     expect(tool.parameters).toEqual({
       type: "object",
