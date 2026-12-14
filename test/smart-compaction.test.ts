@@ -1,6 +1,7 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
+  ExtensionToolContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
@@ -37,13 +38,13 @@ function setup(
 
   activateSmartCompaction(api);
 
-  function createContext(sessionId = "session-a"): ExtensionContext {
+  function createContext(sessionId = "session-a"): ExtensionToolContext {
     return {
       compact,
       hasPendingMessages: () => hasPendingMessages,
       sessionManager: { getSessionId: () => sessionId },
       ui: { notify },
-    } as unknown as ExtensionContext;
+    } as unknown as ExtensionToolContext;
   }
 
   function getTool(): ToolDefinition<any, SmartCompactionDetails> {

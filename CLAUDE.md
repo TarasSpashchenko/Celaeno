@@ -54,7 +54,7 @@ These are load-bearing; breaking one silently breaks resilience. Read the matchi
 
 Query the local sources rather than recalling the API:
 
-- Type definitions: `node_modules/@earendil-works/pi-coding-agent/` (pinned `0.84.1`, also a peer dep)
+- Type definitions: `node_modules/@earendil-works/pi-coding-agent/` (dev-pinned `1.10.0`; peer range `*`, as Pi requires for host-provided packages)
 - `docs/pi-custom-package-guide.md` — packaging, manifest, extension/skill/theme authoring, validation workflow
 - Pi source checkout at `/home/taras_spashchenko/TS/github/pi` (additional working directory)
 
