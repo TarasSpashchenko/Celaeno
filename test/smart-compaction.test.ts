@@ -120,7 +120,7 @@ function sessionCompactEvent(reason: "manual" | "threshold" | "overflow") {
 }
 
 describe("smart-compaction tool", () => {
-  it("registers a required nonblank continuation prompt and no configuration flag", () => {
+  it("registers a required continuation prompt and no configuration flag", () => {
     const harness = setup();
     const tool = harness.getTool();
 
@@ -144,7 +144,6 @@ describe("smart-compaction tool", () => {
         continuationPrompt: {
           type: "string",
           minLength: 1,
-          pattern: "\\S",
           description: expect.any(String),
         },
       },
@@ -152,6 +151,16 @@ describe("smart-compaction tool", () => {
       additionalProperties: false,
     });
     expect(tool.executionMode).toBe("sequential");
+  });
+
+  it.each(["", "   ", "\n\t "])("rejects blank continuation prompt %j without scheduling", async (blank) => {
+    const harness = setup();
+    const ctx = harness.createContext();
+
+    await expect(harness.executeTool(ctx, blank)).rejects.toThrow("must not be blank");
+
+    const result = await harness.executeTool(ctx);
+    expect(result.details).toEqual({ status: "scheduled" });
   });
 
   it("schedules without compacting inside tool execution", async () => {
