@@ -62,6 +62,10 @@ class SmartCompactionController {
   constructor(private readonly pi: ExtensionAPI) {}
 
   execute(ctx: ExtensionContext, continuationPrompt: string) {
+    // Not a schema `pattern`: llama.cpp cannot compile `\S` into a grammar and warns on every request.
+    if (!continuationPrompt.trim()) {
+      throw new Error("continuationPrompt must not be blank.");
+    }
     if (this.activeRequest) {
       if (
         this.activeRequest.phase === "compacting" ||
@@ -343,7 +347,6 @@ export function activateSmartCompaction(pi: ExtensionAPI): void {
       {
         continuationPrompt: Type.String({
           minLength: 1,
-          pattern: "\\S",
           description:
             "Exact self-contained instruction to send as the next user turn after successful compaction. Include the current objective, completed checkpoint, next action, and important constraints needed to continue autonomously.",
         }),
