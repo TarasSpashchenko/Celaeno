@@ -5,6 +5,10 @@
 for context compaction during long tasks, then automatically resumes the task
 after Pi finishes compacting.
 
+Using Claude Code instead of Pi? This repository also holds a
+[Claude Code plugin](claude-code/README.md) with the same purpose. The rest of
+this page is about the Pi extension.
+
 ## How it works
 
 1. The LLM finishes a coherent step, persists important results, and calls
@@ -114,8 +118,9 @@ npm run check
 
 `npm run check` is the fast contributor loop for type-checking and unit tests.
 Before handing off a change, run `npm run verify`; it repeats the fast checks,
-validates the npm package with a dry run, and runs the deterministic no-LLM Pi
-load smoke.
+validates and tests the Claude Code plugin, validates the npm package with a dry
+run, and runs the deterministic no-LLM Pi load smoke. It needs both the `claude`
+and `pi` commands.
 
 The extension source is TypeScript and is loaded directly by Pi; no build step
 is required.

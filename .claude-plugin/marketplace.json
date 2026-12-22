@@ -1,0 +1,14 @@
+{
+  "name": "celaeno",
+  "owner": {
+    "name": "Taras Spashchenko"
+  },
+  "description": "Smart compaction for Claude Code",
+  "plugins": [
+    {
+      "name": "smart-compaction",
+      "source": "./claude-code",
+      "description": "Lets Claude compact context at a completed milestone and resume the task automatically"
+    }
+  ]
+}

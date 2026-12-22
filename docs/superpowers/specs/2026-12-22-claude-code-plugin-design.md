@@ -112,7 +112,7 @@ async function compactAndResume($: EngineInterface, request: CompactionRequest) 
   `$.command.run({ command: 'compact', args: '' })`. Returned `text`, or a rejection, is
   a failure. Success returned no text in every run.
 - **The settle delay** exists because a message typed during compaction reaches
-  `prompt.submit` only after compaction ends (13 to 32 ms later in the probes). It must not
+  `prompt.submit` only after compaction ends (13 to 51 ms later in the live runs). It must not
   run headless: a `-p` process exits during the wait and the continuation is lost.
 - **On failure** the recovery prompt is sent, never `continuationPrompt`. The reason is
   logged with `$.ui.log`, which stays in the transcript for a user who was away.
@@ -123,7 +123,7 @@ async function compactAndResume($: EngineInterface, request: CompactionRequest) 
 |---|---|
 | `prompt.submit` from the user (`composer`, `bridge`, `sdk`, `slack-ping`) with `wait: false` | Cancel, and log that the continuation was skipped |
 | `session.stop` (Esc or Stop) | Cancel silently; no recovery prompt |
-| `session.load` that was not skipped (`/clear`, `/resume`, `/branch`, `/rewind`) | Cancel silently |
+| `session.load` (`/clear`, `/resume`, `/branch`, `/rewind`), as soon as it starts | Cancel silently. Waiting for the switch to finish could let a slow `/resume` receive the continuation |
 
 A compaction that is already running still finishes. Only the continuation is dropped.
 
@@ -172,7 +172,8 @@ on its skip list.
 
 ## Evidence
 
-Observed with throwaway mods on Claude Code 2.1.356, Haiku, small conversations:
+Observed on Claude Code 2.1.356, Haiku, small conversations. Rows marked * were seen only with
+the throwaway prototype; the rest were repeated with the finished plugin:
 
 | Scenario | Result |
 |---|---|
@@ -182,13 +183,15 @@ Observed with throwaway mods on Claude Code 2.1.356, Haiku, small conversations:
 | Esc during compaction | No continuation, no recovery prompt |
 | `/clear` typed during compaction | No continuation in the new session |
 | Compaction vetoed, terminal and headless | Recovery prompt sent |
-| Background agent still running | Compacted and resumed |
-| Subagent told to call the tool | Tool not visible to it |
+| Message queued with `ctrl+x enter` during compaction | Ran in its own turn; the task then resumed |
+| Background agent still running * | Compacted and resumed |
+| Subagent told to call the tool * | Tool not visible to it |
 | Default permission mode, no allow rule | No prompt |
+| Default permission mode, the user's own `ask` rule | The rule decided |
+| Marketplace add and install, isolated configuration | Installed and enabled |
 
-**Not observed:** large contexts, a compaction that fails on an API error, a
-`ctrl+x enter` message, the VS Code extension, the desktop app, and Team or
-Enterprise logins.
+**Not observed:** large contexts, a compaction that fails on an API error, the VS Code
+extension, the desktop app, and Team or Enterprise logins.
 
 ## Known limits
 
