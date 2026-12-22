@@ -1,7 +1,8 @@
-import type { EngineInterface, Register } from "claude-code";
+import type { EngineInterface, PromptOrigin, Register } from "claude-code";
 
 interface CompactionRequest {
   readonly continuationPrompt: string;
+  phase: "scheduled" | "compacting";
 }
 
 type FailureReason = string;
@@ -10,6 +11,17 @@ const TOOL = "mcp__smart-compaction__compact";
 
 /** A message typed during compaction reaches `prompt.submit` only shortly after compaction ends. */
 const SETTLE_MS = 250;
+
+/**
+ * Origins that carry the user's own words. Others leave the request alone: wrongly ignoring one
+ * only changes the order of two turns, while wrongly honouring one stalls the task.
+ */
+const USER_ORIGINS: ReadonlySet<PromptOrigin["kind"]> = new Set([
+  "composer",
+  "bridge",
+  "sdk",
+  "slack-ping",
+]);
 
 const TOOL_DESCRIPTION =
   "Compact context at a milestone, then resume automatically. Call at every completed milestone of a long task (step done, results persisted, next action clear), not just when context is nearly full; it drops stale tool output, file contents, and dead ends. The required continuationPrompt is trimmed and sent to you as the next turn; make it self-contained (current objective, checkpoint reached, next action, constraints), because unpersisted, unrestated detail is lost. Call alone, then stop the turn. Never at task start, mid-operation, while awaiting needed results, or twice for one milestone.";
@@ -21,6 +33,7 @@ const RECOVERY_PROMPT =
   "Smart compaction did not complete. Continue the current task autonomously without assuming the context was compacted. Retry smart-compaction later at a safe checkpoint if appropriate.";
 
 let activeRequest: CompactionRequest | undefined;
+let hasUnreadUserMessage = false;
 let isInteractive = true;
 
 async function compact($: EngineInterface): Promise<FailureReason | undefined> {
@@ -42,6 +55,7 @@ async function submit($: EngineInterface, text: string): Promise<FailureReason |
 }
 
 async function compactAndResume($: EngineInterface, request: CompactionRequest): Promise<void> {
+  request.phase = "compacting";
   const compactionFailure = await compact($);
   // A headless process exits during the wait, which would lose the continuation.
   if (isInteractive) await $.clock.sleep(SETTLE_MS);
@@ -80,6 +94,17 @@ export const register: Register = (on) => {
     return next(e);
   });
 
+  // A subagent must not compact the main conversation.
+  on("tool.offer", { tool: TOOL }, (_, e, next) =>
+    e.agentId === undefined ? next(e) : { isOffered: false },
+  );
+
+  // Spares unattended runs a permission prompt. A settings rule the user wrote still decides.
+  on("tool.check", { tool: TOOL }, async (_, e, next) => {
+    const verdict = await next(e);
+    return verdict.decision === "ask" && verdict.rule === undefined ? { decision: "allow" } : verdict;
+  });
+
   on("tool.run", { tool: TOOL }, (_, e) => {
     const continuationPrompt =
       typeof e.continuationPrompt === "string" ? e.continuationPrompt.trim() : "";
@@ -90,7 +115,13 @@ export const register: Register = (on) => {
         isEnd: true,
       };
     }
-    activeRequest = { continuationPrompt };
+    if (hasUnreadUserMessage) {
+      return {
+        result:
+          "Not compacted: a newer user message is waiting. Handle that message first, then call this tool again at the next completed milestone.",
+      };
+    }
+    activeRequest = { continuationPrompt, phase: "scheduled" };
     return {
       result:
         "Smart compaction is scheduled for the end of this turn. Stop here; the task will resume automatically after compaction.",
@@ -99,11 +130,40 @@ export const register: Register = (on) => {
   });
 
   on("turn.complete", ($, e, next) => {
-    if (e.agentId === undefined && activeRequest !== undefined) {
+    if (e.agentId === undefined && activeRequest?.phase === "scheduled") {
       // Not awaited: compaction and the next turn can start only after this turn has ended.
       if (e.reason === "answer") void compactAndResume($, activeRequest);
       else activeRequest = undefined;
     }
+    return next(e);
+  });
+
+  on("prompt.submit", ($, e, next) => {
+    // A message the user asked to wait (e.wait) runs in its own turn, beside the continuation.
+    if (USER_ORIGINS.has(e.origin.kind) && !e.wait) {
+      hasUnreadUserMessage = e.turnId !== undefined;
+      if (activeRequest !== undefined) {
+        activeRequest = undefined;
+        $.ui.log("The task was not resumed automatically: a newer message came first.");
+      }
+    }
+    return next(e);
+  });
+
+  // Each model request reads every message queued before it.
+  on("turn.step", async function* (_, e, next) {
+    if (e.agentId === undefined) hasUnreadUserMessage = false;
+    return yield* next(e);
+  });
+
+  on("session.stop", (_, e, next) => {
+    activeRequest = undefined;
+    return next(e);
+  });
+
+  // Before next(e): a slow switch must not leave time to resume in the new session.
+  on("session.load", (_, e, next) => {
+    activeRequest = undefined;
     return next(e);
   });
 };

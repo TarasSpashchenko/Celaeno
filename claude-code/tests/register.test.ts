@@ -1,4 +1,4 @@
-import type { On, PromptSubmitInput, SessionCompactResult, ToolSpec } from "claude-code";
+import type { On, PromptOrigin, PromptSubmitInput, SessionCompactResult, ToolSpec } from "claude-code";
 import { expect, mock, test } from "claude-code/testing";
 import type { Engine } from "claude-code/testing";
 
@@ -10,7 +10,10 @@ const COMPACTED: SessionCompactResult = {
   messages: [{ role: "user", text: "summary", toolUses: [] }],
 };
 
+type Host = ReturnType<typeof stubHost>;
+
 interface HostAnswers {
+  compactMs?: number;
   compact?: () => SessionCompactResult;
   command?: () => { text?: string };
   submit?: () => { drop: string } | undefined;
@@ -34,8 +37,14 @@ function stubHost(on: On, answers: HostAnswers = {}) {
     return { value: undefined };
   });
   on("turn.complete", () => ({ text: "" }));
-  on("session.compact", () => {
+  on("turn.step", async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: "", toolUses: [], stopReason: null, usage: null };
+  });
+  on("session.stop", (_, e) => ({ isTurnRunning: e.isTurnRunning }));
+  on("tool.offer", () => ({ isOffered: true }));
+  on("session.compact", async () => {
     events.push("compact");
+    if (answers.compactMs !== undefined) await clock.sleep(answers.compactMs);
     return (answers.compact ?? (() => COMPACTED))();
   });
   on("command.run", (_, e) => {
@@ -67,6 +76,23 @@ const completeTurn = ($: Engine, reason: "answer" | "aborted" | "error" = "answe
     isAborted: reason === "aborted",
     ...(agentId === undefined ? {} : { agentId }),
   });
+
+/** One model request of a running turn, which reads every message queued so far. */
+async function requestModel($: Engine, agentId?: string) {
+  const stream = $.turn.step({
+    turnId: "turn",
+    index: 1,
+    model: "claude-test",
+    messageCount: 1,
+    ...(agentId === undefined ? {} : { agentId }),
+  });
+  while (!(await stream.next()).done);
+}
+
+const sendMessage = (
+  $: Engine,
+  { isMidTurn = false, wait = false, origin = { kind: "composer" } as PromptOrigin } = {},
+) => $.prompt.submit({ text: "hello", wait, origin, ...(isMidTurn ? { turnId: "turn" } : {}) });
 
 test("registers one tool that needs only a continuation prompt", async ($, on) => {
   const host = stubHost(on);
@@ -228,5 +254,196 @@ for (const reason of ["aborted", "error"] as const) {
     await completeTurn($);
     await host.clock.advance(SETTLE_MS);
     expect(host.events).toEqual([]);
+  });
+}
+
+test("a turn that ends while compaction settles does not compact again", async ($, on) => {
+  const host = stubHost(on);
+  await startSession($);
+  await callTool($, "next step");
+  await completeTurn($);
+  await host.clock.settle();
+
+  await completeTurn($);
+  await completeTurn($, "error");
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual(["compact", "submit:next step"]);
+});
+
+test("declines while a user message is unread and lets the turn continue", async ($, on) => {
+  const host = stubHost(on);
+  await startSession($);
+  await sendMessage($, { isMidTurn: true });
+
+  const answer = await callTool($, "next step");
+  expect(answer.deny).toBeUndefined();
+  expect(answer.isEnd).toBeUndefined();
+  expect(answer.result).toMatch(/newer user message/);
+
+  await completeTurn($);
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual([]);
+});
+
+test("accepts once the next model request has read the message", async ($, on) => {
+  stubHost(on);
+  await startSession($);
+  await sendMessage($, { isMidTurn: true });
+  await requestModel($);
+
+  expect(await callTool($, "next step")).toMatchObject({ isEnd: true });
+});
+
+test("a subagent's model request does not mark the message as read", async ($, on) => {
+  stubHost(on);
+  await startSession($);
+  await sendMessage($, { isMidTurn: true });
+  await requestModel($, "agent-1");
+
+  expect((await callTool($, "next step")).isEnd).toBeUndefined();
+});
+
+test("a message that starts its own turn is not unread", async ($, on) => {
+  stubHost(on);
+  await startSession($);
+  await sendMessage($);
+
+  expect(await callTool($, "next step")).toMatchObject({ isEnd: true });
+});
+
+const COMPACT_MS = 1_000;
+const cancellationMoments: Record<string, { reach: (host: Host) => Promise<void>; events: string[] }> = {
+  compacting: { reach: (host) => host.clock.advance(COMPACT_MS - 1), events: ["compact"] },
+  settling: { reach: (host) => host.clock.advance(COMPACT_MS + SETTLE_MS - 1), events: ["compact"] },
+};
+
+for (const [moment, { reach, events }] of Object.entries(cancellationMoments)) {
+  test(`a user message cancels the continuation while ${moment}`, async ($, on) => {
+    const host = stubHost(on, { compactMs: COMPACT_MS });
+    await startSession($);
+    await callTool($, "next step");
+    await completeTurn($);
+    await reach(host);
+
+    await sendMessage($);
+    await host.clock.advance(COMPACT_MS + SETTLE_MS);
+    expect(host.events).toEqual(events);
+    expect(host.logs).toHaveLength(1);
+    expect(host.logs[0]).toMatch(/newer message/);
+  });
+
+  test(`Stop cancels without a recovery prompt while ${moment}`, async ($, on) => {
+    const host = stubHost(on, { compactMs: COMPACT_MS, compact: () => ({ skip: "Compaction canceled." }) });
+    await startSession($);
+    await callTool($, "next step");
+    await completeTurn($);
+    await reach(host);
+
+    await $.session.stop({ isTurnRunning: true });
+    await host.clock.advance(COMPACT_MS + SETTLE_MS);
+    expect(host.events).toEqual(events);
+    expect(host.logs).toEqual([]);
+  });
+}
+
+test("a user message cancels a scheduled request before it compacts", async ($, on) => {
+  const host = stubHost(on);
+  await startSession($);
+  await callTool($, "next step");
+  await sendMessage($, { isMidTurn: true });
+
+  await completeTurn($);
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual([]);
+  expect(host.logs).toHaveLength(1);
+});
+
+test("a user message without a request is not reported", async ($, on) => {
+  const host = stubHost(on);
+  await startSession($);
+  await sendMessage($);
+  expect(host.logs).toEqual([]);
+});
+
+const unrelatedMessages: Record<string, { origin?: PromptOrigin; wait?: boolean }> = {
+  "a background task notice": { origin: { kind: "task-notification" } },
+  "a scheduled prompt": { origin: { kind: "scheduled-trigger" } },
+  "a peer session": { origin: { kind: "peer" } },
+  "an unclassified source": { origin: { kind: "unclassified" } },
+  "a message the user asked to wait": { wait: true },
+};
+
+for (const [source, message] of Object.entries(unrelatedMessages)) {
+  test(`${source} leaves the request alone`, async ($, on) => {
+    const host = stubHost(on);
+    await startSession($);
+    await sendMessage($, { ...message, isMidTurn: true });
+    expect(await callTool($, "next step")).toMatchObject({ isEnd: true });
+    await completeTurn($);
+    await host.clock.settle();
+
+    await sendMessage($, message);
+    await host.clock.advance(SETTLE_MS);
+    expect(host.events).toEqual(["compact", "submit:next step"]);
+    expect(host.logs).toEqual([]);
+  });
+}
+
+test("a session switch cancels as soon as it starts, however long it takes", async ($, on) => {
+  const host = stubHost(on);
+  on("session.load", async () => {
+    await host.clock.sleep(10 * SETTLE_MS);
+    // Only the engine may answer { id }, so this stub ends the switch the other way.
+    return { skip: "stubbed" };
+  });
+  await startSession($);
+  await callTool($, "next step");
+  await completeTurn($);
+  await host.clock.settle();
+
+  const switching = $.session.load({ id: "other-session" });
+  await host.clock.advance(20 * SETTLE_MS);
+  await switching;
+  expect(host.events).toEqual(["compact"]);
+  expect(host.logs).toEqual([]);
+});
+
+test("a cancelled flow does not disturb the request that replaced it", async ($, on) => {
+  const host = stubHost(on, { compactMs: COMPACT_MS });
+  await startSession($);
+  await callTool($, "old");
+  await completeTurn($);
+  await host.clock.advance(COMPACT_MS / 2);
+  await sendMessage($);
+
+  await callTool($, "new");
+  await completeTurn($);
+  await host.clock.advance(2 * COMPACT_MS);
+  expect(host.events).toEqual(["compact", "compact", "submit:new"]);
+});
+
+test("is offered to the main conversation only", async ($, on) => {
+  stubHost(on);
+  await startSession($);
+  const question = { tool: TOOL, provider: { plugin: "smart-compaction", tier: "user" }, for: "list" } as const;
+
+  expect(await $.tool.offer(question)).toMatchObject({ isOffered: true });
+  expect(await $.tool.offer({ ...question, agentId: "agent-1" })).toMatchObject({ isOffered: false });
+});
+
+const verdicts = [
+  { from: { decision: "ask" }, to: "allow" },
+  { from: { decision: "ask", rule: TOOL }, to: "ask" },
+  { from: { decision: "deny", rule: TOOL }, to: "deny" },
+  { from: { decision: "deny" }, to: "deny" },
+] as const;
+
+for (const { from, to } of verdicts) {
+  test(`permission ${JSON.stringify(from)} becomes ${to}`, async ($, on) => {
+    stubHost(on);
+    on("tool.check", () => from);
+    await startSession($);
+
+    expect(await $.tool.check({ tool: TOOL, input: { continuationPrompt: "next step" } })).toMatchObject({ decision: to });
   });
 }
