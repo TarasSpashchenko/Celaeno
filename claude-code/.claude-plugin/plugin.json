@@ -1,0 +1,17 @@
+{
+  "name": "smart-compaction",
+  "version": "0.1.0",
+  "description": "Lets Claude compact context at a completed milestone and resume the task automatically",
+  "author": {
+    "name": "Taras Spashchenko"
+  },
+  "repository": "https://github.com/TarasSpashchenko/Celaeno",
+  "keywords": [
+    "compaction",
+    "context",
+    "agent"
+  ],
+  "engines": {
+    "claude-code": ">=2.1.356"
+  }
+}
