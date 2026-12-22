@@ -1,9 +1,17 @@
-import type { On, PromptOrigin, PromptSubmitInput, SessionCompactResult, ToolSpec } from "claude-code";
+import type {
+  On,
+  PromptOrigin,
+  PromptSubmitInput,
+  PromptSubmitResult,
+  SessionCompactResult,
+  ToolSpec,
+} from "claude-code";
 import { expect, mock, test } from "claude-code/testing";
-import type { Engine } from "claude-code/testing";
+import type { Engine, MockClock } from "claude-code/testing";
 
 const TOOL = "mcp__smart-compaction__compact";
 const SETTLE_MS = 250;
+const COMPACT_MS = 1_000;
 const RECOVERY_PROMPT =
   "Smart compaction did not complete. Continue the current task autonomously without assuming the context was compacted. Retry smart-compaction later at a safe checkpoint if appropriate.";
 const COMPACTED: SessionCompactResult = {
@@ -17,6 +25,8 @@ interface HostAnswers {
   compact?: () => SessionCompactResult;
   command?: () => { text?: string };
   submit?: () => { drop: string } | undefined;
+  /** Stands for the UserPromptSubmit settings hooks a user's message passes before it enters. */
+  enter?: (clock: MockClock, text: string) => Promise<PromptSubmitResult>;
 }
 
 /** Stands in for Claude Code beneath the plugin and records what the plugin did. */
@@ -36,6 +46,7 @@ function stubHost(on: On, answers: HostAnswers = {}) {
     logs.push(e.text);
     return { value: undefined };
   });
+  on("turn.start", (_, e) => ({ turnId: e.turnId }));
   on("turn.complete", () => ({ text: "" }));
   on("turn.step", async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: "", toolUses: [], stopReason: null, usage: null };
@@ -52,7 +63,7 @@ function stubHost(on: On, answers: HostAnswers = {}) {
     return (answers.command ?? (() => ({})))();
   });
   on("prompt.submit", (_, e) => {
-    if (e.origin.kind !== "plugin") return { text: e.text };
+    if (e.origin.kind !== "plugin") return answers.enter?.(clock, e.text) ?? { text: e.text };
     events.push(`submit:${e.text}`);
     continuations.push(e);
     return answers.submit?.() ?? { text: e.text };
@@ -76,6 +87,9 @@ const completeTurn = ($: Engine, reason: "answer" | "aborted" | "error" = "answe
     isAborted: reason === "aborted",
     ...(agentId === undefined ? {} : { agentId }),
   });
+
+const startTurn = ($: Engine, agentId?: string) =>
+  $.turn.start({ turnId: "turn", text: "", ...(agentId === undefined ? {} : { agentId }) });
 
 /** One model request of a running turn, which reads every message queued so far. */
 async function requestModel($: Engine, agentId?: string) {
@@ -270,6 +284,19 @@ test("a turn that ends while compaction settles does not compact again", async (
   expect(host.events).toEqual(["compact", "submit:next step"]);
 });
 
+test("a turn that ends during compaction does not compact again", async ($, on) => {
+  const host = stubHost(on, { compactMs: COMPACT_MS });
+  await startSession($);
+  await callTool($, "next step");
+  await completeTurn($);
+  await host.clock.advance(COMPACT_MS / 2);
+
+  await completeTurn($);
+  await completeTurn($, "error");
+  await host.clock.advance(COMPACT_MS + SETTLE_MS);
+  expect(host.events).toEqual(["compact", "submit:next step"]);
+});
+
 test("declines while a user message is unread and lets the turn continue", async ($, on) => {
   const host = stubHost(on);
   await startSession($);
@@ -303,6 +330,35 @@ test("a subagent's model request does not mark the message as read", async ($, o
   expect((await callTool($, "next step")).isEnd).toBeUndefined();
 });
 
+test("declines while a hook still holds the user's message", async ($, on) => {
+  const host = stubHost(on, {
+    enter: async (clock, text) => {
+      await clock.sleep(COMPACT_MS);
+      return { text };
+    },
+  });
+  await startSession($);
+  const sending = sendMessage($, { isMidTurn: true });
+  await host.clock.settle();
+  await requestModel($);
+  expect((await callTool($, "too early")).isEnd).toBeUndefined();
+
+  await host.clock.advance(COMPACT_MS);
+  await sending;
+  expect((await callTool($, "entered, not read")).isEnd).toBeUndefined();
+
+  await requestModel($);
+  expect(await callTool($, "read")).toMatchObject({ isEnd: true });
+});
+
+test("a message that a hook blocked is not unread", async ($, on) => {
+  stubHost(on, { enter: async () => ({ drop: "blocked" }) });
+  await startSession($);
+  await sendMessage($, { isMidTurn: true });
+
+  expect(await callTool($, "next step")).toMatchObject({ isEnd: true });
+});
+
 test("a message that starts its own turn is not unread", async ($, on) => {
   stubHost(on);
   await startSession($);
@@ -311,7 +367,6 @@ test("a message that starts its own turn is not unread", async ($, on) => {
   expect(await callTool($, "next step")).toMatchObject({ isEnd: true });
 });
 
-const COMPACT_MS = 1_000;
 const cancellationMoments: Record<string, { reach: (host: Host) => Promise<void>; events: string[] }> = {
   compacting: { reach: (host) => host.clock.advance(COMPACT_MS - 1), events: ["compact"] },
   settling: { reach: (host) => host.clock.advance(COMPACT_MS + SETTLE_MS - 1), events: ["compact"] },
@@ -331,20 +386,20 @@ for (const [moment, { reach, events }] of Object.entries(cancellationMoments)) {
     expect(host.logs).toHaveLength(1);
     expect(host.logs[0]).toMatch(/newer message/);
   });
-
-  test(`Stop cancels without a recovery prompt while ${moment}`, async ($, on) => {
-    const host = stubHost(on, { compactMs: COMPACT_MS, compact: () => ({ skip: "Compaction canceled." }) });
-    await startSession($);
-    await callTool($, "next step");
-    await completeTurn($);
-    await reach(host);
-
-    await $.session.stop({ isTurnRunning: true });
-    await host.clock.advance(COMPACT_MS + SETTLE_MS);
-    expect(host.events).toEqual(events);
-    expect(host.logs).toEqual([]);
-  });
 }
+
+test("Stop during compaction cancels without a recovery prompt", async ($, on) => {
+  const host = stubHost(on, { compactMs: COMPACT_MS, compact: () => ({ skip: "Compaction canceled." }) });
+  await startSession($);
+  await callTool($, "next step");
+  await completeTurn($);
+  await host.clock.advance(COMPACT_MS / 2);
+
+  await $.session.stop({ isTurnRunning: true });
+  await host.clock.advance(COMPACT_MS + SETTLE_MS);
+  expect(host.events).toEqual(["compact"]);
+  expect(host.logs).toEqual([]);
+});
 
 test("a user message cancels a scheduled request before it compacts", async ($, on) => {
   const host = stubHost(on);
@@ -388,6 +443,72 @@ for (const [source, message] of Object.entries(unrelatedMessages)) {
     expect(host.logs).toEqual([]);
   });
 }
+
+/** Brings a request to the point where another turn took the slot after compaction. */
+async function reachTurnBeforeContinuation($: Engine, host: Host) {
+  await startSession($);
+  await callTool($, "next step");
+  await completeTurn($);
+  await host.clock.settle();
+  await startTurn($);
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual(["compact"]);
+}
+
+test("waits for a turn that runs before the continuation", async ($, on) => {
+  const host = stubHost(on);
+  await reachTurnBeforeContinuation($, host);
+
+  await completeTurn($);
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual(["compact", "submit:next step"]);
+});
+
+test("a subagent's turn does not hold the continuation back", async ($, on) => {
+  const host = stubHost(on);
+  await startSession($);
+  await callTool($, "next step");
+  await completeTurn($);
+  await startTurn($, "agent-1");
+
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual(["compact", "submit:next step"]);
+});
+
+test("a user message during a turn before the continuation cancels it", async ($, on) => {
+  const host = stubHost(on);
+  await reachTurnBeforeContinuation($, host);
+
+  await sendMessage($, { isMidTurn: true });
+  await completeTurn($);
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual(["compact"]);
+  expect(host.logs).toHaveLength(1);
+});
+
+test("Stop during a turn before the continuation cancels it", async ($, on) => {
+  const host = stubHost(on);
+  await reachTurnBeforeContinuation($, host);
+
+  await $.session.stop({ isTurnRunning: true });
+  await completeTurn($, "aborted");
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual(["compact"]);
+  expect(host.logs).toEqual([]);
+});
+
+test("a call during a turn before the continuation keeps both that turn and the first prompt", async ($, on) => {
+  const host = stubHost(on);
+  await reachTurnBeforeContinuation($, host);
+
+  const answer = await callTool($, "second");
+  expect(answer.isEnd).toBeUndefined();
+  expect(answer.result).toMatch(/waiting to resume/);
+
+  await completeTurn($);
+  await host.clock.advance(SETTLE_MS);
+  expect(host.events).toEqual(["compact", "submit:next step"]);
+});
 
 test("a session switch cancels as soon as it starts, however long it takes", async ($, on) => {
   const host = stubHost(on);
@@ -434,6 +555,9 @@ test("is offered to the main conversation only", async ($, on) => {
 const verdicts = [
   { from: { decision: "ask" }, to: "allow" },
   { from: { decision: "ask", rule: TOOL }, to: "ask" },
+  { from: { decision: "ask", hook: "PreToolUse" }, to: "ask" },
+  { from: { decision: "ask", plugin: "another-mod" }, to: "ask" },
+  { from: { decision: "ask", setting: "permissions.someOption" }, to: "ask" },
   { from: { decision: "deny", rule: TOOL }, to: "deny" },
   { from: { decision: "deny" }, to: "deny" },
 ] as const;
@@ -447,3 +571,12 @@ for (const { from, to } of verdicts) {
     expect(await $.tool.check({ tool: TOOL, input: { continuationPrompt: "next step" } })).toMatchObject({ decision: to });
   });
 }
+
+test("permission stays at an organization's ceiling", async ($, on) => {
+  stubHost(on);
+  on("tool.check", () => ({ decision: "ask" }));
+  await startSession($);
+
+  const question = { tool: TOOL, input: { continuationPrompt: "next step" }, ceiling: "ask" } as const;
+  expect(await $.tool.check(question)).toMatchObject({ decision: "ask" });
+});

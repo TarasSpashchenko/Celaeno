@@ -66,8 +66,8 @@ Develop: `claude --plugin-dir ./claude-code`.
 ## Behaviour
 
 ```text
-(none) --tool call--> scheduled --turn ends--> compacting --settle--> submit --> (none)
-              any of: newer user message, Esc, session switch ------------------> (none)
+(none) --tool call--> scheduled --turn ends--> compacting --> resuming --submit--> (none)
+              any of: newer user message, Esc, session switch -------------------> (none)
 ```
 
 At most one request is active, held in a module variable. Asynchronous work keeps a
@@ -81,13 +81,15 @@ Checked in this order, in a `tool.run` hook:
 | Condition | Answer to Claude | Turn ends? |
 |---|---|---|
 | `continuationPrompt` is blank after trimming | Error: must not be blank | No |
-| A request is already active | Already scheduled; the first prompt is kept | Yes |
+| An earlier request is waiting to resume | Not compacted: finish the current message first | No |
+| A request is scheduled or compacting | Already scheduled; the first prompt is kept | Yes |
 | A user message is waiting unread | Not compacted: handle that message, then call again at the next milestone | No |
 | Otherwise | Scheduled; stop here | Yes (`isEnd: true`) |
 
-A user message is **unread** when it was typed during the running turn and no model
-request has started since. `prompt.submit` sets the flag and the main loop's next
-`turn.step` clears it. If the turn does not end, Claude Code hands the message to
+A user message is **unread** from the moment it is sent during a turn until a model
+request starts after it entered. The user's own `UserPromptSubmit` hooks can hold it for
+seconds in between, so the plugin counts messages still entering, sets a flag once
+`next(e)` resolves, and clears the flag at the main loop's next `turn.step`. If the turn does not end, Claude Code hands the message to
 Claude at the next step, so nothing has to be deferred.
 
 ### Compaction and resume
@@ -96,16 +98,17 @@ When the main loop's `turn.complete` arrives with reason `answer`, the flow star
 without being awaited. With any other reason the request is dropped.
 
 ```ts
-async function compactAndResume($: EngineInterface, request: CompactionRequest) {
-  const failure = await compact($);
+async function resume($: EngineInterface, request: CompactionRequest) {
   if (isInteractive) await $.clock.sleep(SETTLE_MS); // 250
-  if (activeRequest !== request) return;
+  if (activeRequest !== request || isTurnRunning) return;
   activeRequest = undefined;
-  const text = failure === undefined ? request.continuationPrompt : RECOVERY_PROMPT;
-  const sent = await $.prompt.submit({ text });
-  if (sent.drop !== undefined) $.ui.log(`Continuation was not delivered: ${sent.drop}`);
+  // log a compaction failure, then submit continuationPrompt or RECOVERY_PROMPT
 }
 ```
+
+- **Another turn may run first**, such as a background-task notice. A continuation
+  submitted behind it could no longer be cancelled, so `resume` waits and that turn's end
+  calls it again. The request stays cancellable the whole time.
 
 - **Terminal:** `compact` calls `$.session.compact()`. A rejection or a `skip` is a failure.
 - **Headless:** that call is refused there, so `compact` runs
@@ -138,8 +141,8 @@ wrongly ignoring one only changes the order, while wrongly honouring one stalls 
    reads "The smart-compaction plugin sent a message: ...". Claude wrote that text, so
    it must not later read as the user's approval of something.
 2. **The tool approves itself, narrowly.** In default permission mode an unattended run
-   would stop at a prompt. A `tool.check` hook turns `ask` into `allow` only when no
-   settings rule decided. A user's own `ask` or `deny` rule stands.
+   would stop at a prompt. A `tool.check` hook turns `ask` into `allow` only when
+   nothing decided it on purpose: no rule, hook, other mod, setting or organization.
 3. **Subagents do not get the tool.** `tool.offer` hides it when `agentId` is set,
    because it would compact the main conversation.
 
@@ -187,7 +190,9 @@ the throwaway prototype; the rest were repeated with the finished plugin:
 | Background agent still running * | Compacted and resumed |
 | Subagent told to call the tool * | Tool not visible to it |
 | Default permission mode, no allow rule | No prompt |
-| Default permission mode, the user's own `ask` rule | The rule decided |
+| Default permission mode, the user's own `ask` rule or `PreToolUse` hook | The user's choice decided |
+| Message held for 12 s by the user's `UserPromptSubmit` hook | Not compacted while it was held |
+| Message sent during a turn that ran before the continuation | Message answered; continuation cancelled |
 | Marketplace add and install, isolated configuration | Installed and enabled |
 
 **Not observed:** large contexts, a compaction that fails on an API error, the VS Code
@@ -218,7 +223,7 @@ network or model. Tests cover:
 8. A dropped submission being logged, and a later request still working
 9. Subagent `turn.complete` ignored; aborted and failed turns dropping the request
 10. A cancelled flow not disturbing the request that replaced it
-11. Permission: `ask` allowed only without a rule; `deny` untouched
+11. Permission: `ask` allowed only when nothing decided it on purpose; `deny` untouched
 12. The tool hidden from subagents
 
 Before release, by hand: one real multi-milestone task in the terminal to see whether

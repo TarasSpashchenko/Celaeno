@@ -63,11 +63,12 @@ It is deliberately not a port of the Pi controller: no delivery retries, no self
 Load-bearing rules. `claude-code/tests/register.test.ts` protects all but the last:
 
 - **The user wins.** A user message, Stop, or a session switch cancels the active request. Machine origins (task notices, schedules, peers) and messages the user asked to wait do not.
-- **An unread message blocks compaction.** The tool then answers without `isEnd`, so the turn goes on and Claude reads the message.
+- **An unread message blocks compaction.** The tool then answers without `isEnd`, so the turn goes on and Claude reads the message. A message counts as unread from Enter, while the user's own `UserPromptSubmit` hooks still hold it, until a model request starts after it entered.
+- **Never submit behind a running turn.** A queued continuation cannot be cancelled. `resume` returns while a turn runs, and that turn's `turn.complete` calls it again.
 - **The settle delay is interactive only.** It catches messages typed during compaction. In a headless session the process exits during the wait and the continuation is lost.
 - **`session.load` cancels before `next(e)`.** Afterwards is too late for a slow `/resume`.
 - **The continuation is never sent `asUser`.** Claude wrote it, so it must not read as the user's approval.
-- **Self-approval yields to settings rules.** `tool.check` turns `ask` into `allow` only when `verdict.rule` is absent.
+- **Self-approval covers the default prompt only.** `tool.check` turns `ask` into `allow` only when nothing in `VERDICT_SOURCES` decided it.
 - **No `session.compact` hook.** Claude Code skips it for user-installed mods on Team and Enterprise logins.
 
 The plugin is installed from `claude-code/` alone, so it cannot import from the rest of the repository. API types for the installed version: `claude-code/.claude-plugin/types/`, written by Claude Code once it has loaded the plugin with `--plugin-dir`.

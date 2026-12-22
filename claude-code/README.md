@@ -22,7 +22,7 @@ claude plugin install smart-compaction --marketplace TarasSpashchenko/Celaeno
 ```
 
 There is nothing to configure. Claude decides when to call the tool, and you can
-also ask for it: "use smart compaction after each milestone".
+also ask for it: "use smart compaction between milestones".
 
 ## How it works
 
@@ -43,7 +43,7 @@ assuming that the context was compacted. The reason stays in the transcript.
 | Send a message during compaction | Claude answers it, and the task does not resume by itself |
 | Press Esc during compaction | Nothing resumes |
 | Run `/clear` or `/resume` during compaction | Nothing resumes in the other session |
-| Queue a message with `ctrl+x enter` | It runs in its own turn, and the task still resumes |
+| Queue a message with `ctrl+x enter` | It runs in its own turn, and then the task resumes, unless you send another message or press Esc first |
 
 After you cancel a resume, tell Claude to continue when you are ready.
 
@@ -53,9 +53,11 @@ because Claude wrote it.
 ## Permissions
 
 The tool only compacts the conversation, so the plugin approves its calls where
-Claude Code would otherwise ask. Your own rules come first: to be asked each time,
-add `mcp__smart-compaction__compact` to `permissions.ask` in your settings, or to
-`permissions.deny` to block it.
+Claude Code would ask by default. Anything set on purpose comes first: your permission
+rules, a `PreToolUse` hook, another plugin, or your organization. To be asked each
+time, add `mcp__smart-compaction__compact` to `permissions.ask` in your settings, or
+to `permissions.deny` to block it. In plan mode Claude Code does not let the plugin
+approve the call.
 
 Subagents do not get the tool.
 
