@@ -19,11 +19,12 @@
     ]
   },
   "scripts": {
-    "test": "vitest --run",
+    "test": "vitest --run --dir test",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
+    "check:claude": "claude plugin validate --strict . && claude plugin validate --strict ./claude-code && claude plugin test ./claude-code",
     "pack:dry-run": "npm pack --dry-run",
-    "verify": "npm run check && npm run pack:dry-run && pi -e ./extensions/smart-compaction.ts --list-models"
+    "verify": "npm run check && npm run check:claude && npm run pack:dry-run && pi -e ./extensions/smart-compaction.ts --list-models"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

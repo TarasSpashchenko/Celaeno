@@ -6,20 +6,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `pi-smart-compaction` — a package for the [Pi coding agent](https://pi.dev) that registers one LLM-callable tool, `smart-compaction`. The model calls it at a safe checkpoint with a `continuationPrompt`; the extension defers to `turn_end`, invokes Pi's native `ctx.compact()`, then re-injects the prompt as a follow-up user message so the task resumes.
 
-The whole product is `extensions/smart-compaction.ts` (~370 lines). There is no build step — Pi loads the TypeScript directly. `package.json:pi.extensions` is the manifest Pi reads.
+The Pi product is `extensions/smart-compaction.ts` (~370 lines). There is no build step — Pi loads the TypeScript directly. `package.json:pi.extensions` is the manifest Pi reads.
+
+`claude-code/` is a second, independent product: a Claude Code plugin (a "mod") with the same purpose. See [Claude Code plugin](#claude-code-plugin). Everything between here and that section is about the Pi extension.
 
 ## Commands
 
 ```sh
 npm run check       # typecheck + vitest --run — the fast loop
-npm test            # vitest --run
-npx vitest --run -t "substring of test name"   # single test
+npm test            # vitest --run --dir test (Vitest cannot load the plugin's tests)
+npm test -- -t "substring of test name"   # single test
 npm run typecheck   # tsc --noEmit
-npm run verify      # check + npm pack --dry-run + real `pi` load smoke (no LLM)
+npm run check:claude  # validate + test the Claude Code plugin (needs `claude`, no LLM)
+npm run verify      # check + check:claude + npm pack --dry-run + real `pi` load smoke (no LLM)
 pi -e .             # load this package into a live Pi session
+claude --plugin-dir ./claude-code   # load the plugin into a live Claude Code session
 ```
 
-Run `npm run verify` before handing off a change. Its last stage shells out to the real `pi` binary, so it fails if Pi isn't installed.
+Run `npm run verify` before handing off a change. It shells out to the real `claude` and `pi` binaries, so it fails if either isn't installed.
 
 ## Architecture
 
@@ -50,6 +54,25 @@ These are load-bearing; breaking one silently breaks resilience. Read the matchi
 
 `test/smart-compaction.test.ts` drives the extension through a hand-rolled fake `ExtensionAPI`/`ExtensionContext` (`setup()` at the top): handlers are captured into a map, `emit()` fires them, and `vi.fn()` stands in for `compact`, `notify`, `sendUserMessage`. No real Pi. Session changes are simulated by swapping the id `createContext()` returns; hostile hosts are simulated by making the mocks throw. New behavior gets a test in this file — there is nowhere else.
 
+## Claude Code plugin
+
+`claude-code/hooks/register.ts` is the whole plugin; `.claude-plugin/marketplace.json` at the repository root makes it installable. Design and evidence: `docs/superpowers/specs/2026-12-22-claude-code-plugin-design.md`.
+
+It is deliberately not a port of the Pi controller: no delivery retries, no self-input marker, no deferral across turns, no adoption of automatic compaction. Claude Code makes each unnecessary; the design doc says why. Do not add them back for symmetry.
+
+Load-bearing rules. `claude-code/tests/register.test.ts` protects all but the last:
+
+- **The user wins.** A user message, Stop, or a session switch cancels the active request. Machine origins (task notices, schedules, peers) and messages the user asked to wait do not.
+- **An unread message blocks compaction.** The tool then answers without `isEnd`, so the turn goes on and Claude reads the message. A message counts as unread from Enter, while the user's own `UserPromptSubmit` hooks still hold it, until a model request starts after it entered.
+- **Never submit behind a running turn.** A queued continuation cannot be cancelled. `resume` returns while a turn runs, and that turn's `turn.complete` calls it again.
+- **The settle delay is interactive only.** It catches messages typed during compaction. In a headless session the process exits during the wait and the continuation is lost.
+- **`session.load` cancels before `next(e)`.** Afterwards is too late for a slow `/resume`.
+- **The continuation is never sent `asUser`.** Claude wrote it, so it must not read as the user's approval.
+- **Self-approval covers the default prompt only.** `tool.check` turns `ask` into `allow` only when nothing in `VERDICT_SOURCES` decided it.
+- **No `session.compact` hook.** Claude Code skips it for user-installed mods on Team and Enterprise logins.
+
+The plugin is installed from `claude-code/` alone, so it cannot import from the rest of the repository. API types for the installed version: `claude-code/.claude-plugin/types/`, written by Claude Code once it has loaded the plugin with `--plugin-dir`.
+
 ## Pi API reference
 
 Query the local sources rather than recalling the API:
@@ -61,4 +84,4 @@ Query the local sources rather than recalling the API:
 ## Conventions
 
 - Commit subjects: `feat:`, `fix:`, `docs:`. Work lands on a branch and merges via PR to `master`.
-- `README.md` documents the runtime contract (supersession rules, retry counts, cancellation triggers) in prose. Behavior changes to those rules need a README update in the same change.
+- `README.md` documents the Pi runtime contract (supersession rules, retry counts, cancellation triggers) in prose, and `claude-code/README.md` the Claude Code one. Behavior changes to those rules need a README update in the same change.
